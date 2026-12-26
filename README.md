@@ -45,7 +45,11 @@ This needs the repository to be public. While it is private, add a read-only tok
 
 ### Publishing a new version
 
-Raise `version` in `src-tauri/Cargo.toml` and push to `main`. GitHub builds all installers and publishes them as a release.
+1. Raise `version` in `src-tauri/Cargo.toml` and push to `main`.
+2. Start **Actions > Build > Run workflow** on `main`. It builds all installers and publishes them as a release.
+
+Nothing is built automatically, because builds of private repositories use up GitHub Actions minutes. You can also build
+on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.2.0`.
 
 ## Discord and OBS
 
