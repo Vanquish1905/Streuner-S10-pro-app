@@ -4,8 +4,13 @@ $setup = (Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe)[0].Ful
 $dir = "$env:LOCALAPPDATA\S10 Studio"
 $env:S10_SIMULATE = '1'
 function Running { @(Get-Process s10-studio -ErrorAction SilentlyContinue).Count }
+# Start-Process -Wait would also wait for the app that the installer starts.
+function Run($file, $flags) {
+    $p = Start-Process $file $flags -PassThru
+    if (-not $p.WaitForExit(120000)) { throw "$file $flags did not finish" }
+}
 
-Start-Process $setup '/S' -Wait
+Run $setup '/S'
 $before = (Get-ChildItem $dir -Recurse -File).FullName
 Write-Host "Installed:`n$($before -join "`n")"
 
@@ -20,7 +25,7 @@ $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 $bmp.Save("$PWD\screenshot.png")
 
 # The same way the app's own updater runs the installer while the app is open.
-Start-Process $setup '/P', '/R', '/UPDATE' -Wait
+Run $setup @('/P', '/R', '/UPDATE')
 Start-Sleep 10
 if ((Running) -ne 1) { throw 'The app did not restart after the update' }
 $after = (Get-ChildItem $dir -Recurse -File).FullName
@@ -34,6 +39,6 @@ Get-Process s10-studio | ForEach-Object { Write-Host "Memory in background: $([i
 if (Get-Process msedgewebview2 -ErrorAction SilentlyContinue) { Write-Host 'note: a WebView2 process is still around' }
 
 Get-Process s10-studio | Stop-Process -Force
-Start-Process "$dir\uninstall.exe" '/S' -Wait
+Run "$dir\uninstall.exe" '/S'
 Start-Sleep 5
 if (Test-Path "$dir\s10-studio.exe") { throw 'The app was not removed' }
