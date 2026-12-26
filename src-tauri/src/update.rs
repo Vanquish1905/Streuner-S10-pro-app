@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+type Res<T> = Result<T, String>;
+
 pub const REPO: &str = "Vanquish1905/Streuner-S10-pro-app";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -83,10 +85,18 @@ fn get(url: &str, accept: &str, token: &str, secs: u64) -> Result<ureq::Body, St
     }
 }
 
-pub fn check(token: &str) -> Result<Option<Update>, String> {
+pub fn check(token: &str) -> Res<Option<Update>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let v: Value = get(&url, "application/vnd.github+json", token, 15)?.read_json().map_err(|e| e.to_string())?;
     pick(&v, VERSION, suffix())
+}
+
+/// Downloads a newer version to `to`, if there is one, for an installer that is older than the newest release.
+pub fn fetch_newer(to: &Path) -> Res<bool> {
+    let Some(u) = check("")? else { return Ok(false) };
+    let body = get(&u.url, "application/octet-stream", "", 600)?;
+    save_verified(body.into_reader(), to, &u.sha256, u.size, |_| ())?;
+    Ok(true)
 }
 
 pub fn dir(base: &Path) -> PathBuf {

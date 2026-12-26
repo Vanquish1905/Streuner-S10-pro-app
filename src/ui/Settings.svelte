@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { S, call, toast, type Update } from '../state.svelte';
+  import { S, call, kinds, toast, type Kind, type Update } from '../state.svelte';
   import Icon from './Icon.svelte';
   import PictureField from './PictureField.svelte';
   const s = $derived(S.cfg.settings);
@@ -15,12 +15,13 @@
     S.secrets[name] = !!secret[name]?.trim();
     secret[name] = '';
   }
-  async function connect() {
-    busy = 'discord';
-    if (secret.discord_client_secret) await save('discord_client_secret');
-    s.discord_enabled = true;
-    // Wait until the settings are stored, then ask Discord.
-    setTimeout(async () => { await call('discord_connect'); busy = ''; }, 500);
+  const binds = kinds().filter((k) => k.bind);
+  let left = $state(0);
+  let sending = $state('');
+  async function sendKey(b: Kind) {
+    sending = b.kind;
+    for (left = 6; left > 0; left--) await new Promise((r) => setTimeout(r, 1000));
+    call('send_keys', { keys: b.key });
   }
   async function writeBoot() {
     busy = 'boot';
@@ -115,18 +116,15 @@
             <button onclick={() => call('test_seamless')} disabled={!S.device}>Show a test picture for 4 seconds</button>
             <p class="dim small">If you see one smooth colour gradient, turn it on. If the deck stays black, leave it off.</p></section>
         {:else if S.settings === 'discord'}
-          {#if S.services.discord.connected}<p class="ok"><Icon name="circle-check" size={17} /> Connected as {S.services.discord.user}</p>
-          {:else if s.discord_enabled && S.services.discord.error}<p class="note">{S.services.discord.error}</p>{/if}
-          <p>Mute, deafen and volume then work even when Discord is in the background, and the keys always show the real state. Discord asks you to create a free personal "application" for this once:</p>
-          <ol><li>Open <button class="link" onclick={() => call('open_link')}>discord.com/developers/applications</button> and click <b>New Application</b>. Any name works.</li>
-            <li>Go to <b>OAuth2</b>, add <code>{S.redirect}</code> under Redirects and save.</li>
-            <li>Copy the <b>Client ID</b> and <b>Client Secret</b> into the fields below.</li>
-            <li>Click Connect and allow it in the Discord window that opens.</li></ol>
-          <label class="field"><span>Client ID</span><input bind:value={s.discord_client_id} /></label>
-          <label class="field"><span>Client Secret</span><input type="password" autocomplete="off" placeholder={S.secrets.discord_client_secret ? 'Saved' : ''} bind:value={secret.discord_client_secret} /></label>
-          <div class="row"><button class="main" onclick={connect} disabled={!s.discord_client_id || (!secret.discord_client_secret && !S.secrets.discord_client_secret) || busy === 'discord'}>Connect</button>
-            {#if s.discord_enabled}<button onclick={() => (s.discord_enabled = false)}>Turn off</button>{/if}</div>
-          <p class="dim small">Without this, Discord keys can press a backup shortcut that you also set in Discord under Settings &gt; Keybinds.</p>
+          <p>Your deck presses special keys that no keyboard has. Tell Discord once what they mean, and they work everywhere, also in games. There is no login and no token.</p>
+          <ol><li>In Discord, open <b>User Settings &gt; Keybinds</b> and click <b>Add a Keybind</b>.</li>
+            <li>Choose the action, for example <b>Toggle Mute</b>.</li>
+            <li>Click <b>Record Keybind</b> and press the deck key for it. Or click <b>Press for me</b> below and record within 6 seconds.</li>
+            <li>Click <b>Stop Recording</b>. Done, every deck key with this function now works.</li></ol>
+          <div class="binds">{#each binds as b (b.kind)}<b>{b.bind}</b><code>{b.key?.split('|')[1]}</code>
+            <button class="small" disabled={left > 0} onclick={() => sendKey(b)}>{left > 0 && sending === b.kind ? `Pressing in ${left}…` : 'Press for me'}</button>{/each}</div>
+          <p class="dim small">You only need the ones you use. Turning Discord louder or quieter and opening channels work without this.</p>
+          <p class="dim small">Discord doesn't tell other programs whether you are muted, so these keys can't show it. If you want a key that does, use <b>Microphone &gt; Mute</b>: it mutes your mic for every program. On Linux with Wayland, Discord may not hear keys while another window is in front.</p>
         {:else if S.settings === 'obs'}
           {#if S.services.obs.connected}<p class="ok"><Icon name="circle-check" size={17} /> Connected</p>
           {:else if s.obs_enabled && S.services.obs.error}<p class="note">{S.services.obs.error}</p>{/if}
@@ -179,6 +177,7 @@
   .line select { width: 130px; }
   .num { width: 84px !important; }
   .note { background: color-mix(in srgb, var(--yellow) 15%, transparent); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
+  .binds { display: grid; grid-template-columns: 1fr auto auto; gap: 8px 12px; align-items: center; }
   .ok { color: var(--green); display: flex; gap: 6px; align-items: center; }
   ol { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
   code { background: var(--bg); padding: 1px 6px; border-radius: 5px; user-select: text; -webkit-user-select: text; }

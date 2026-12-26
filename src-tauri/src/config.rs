@@ -196,8 +196,6 @@ pub struct Settings {
     pub obs_enabled: bool,
     pub obs_host: String,
     pub obs_port: u16,
-    pub discord_enabled: bool,
-    pub discord_client_id: String,
     /// Show on the touch strip what a knob does while it is turned.
     pub knob_display: bool,
     pub ha_url: String,
@@ -226,8 +224,6 @@ impl Default for Settings {
             obs_enabled: false,
             obs_host: "127.0.0.1".into(),
             obs_port: 4455,
-            discord_enabled: false,
-            discord_client_id: String::new(),
             knob_display: true,
             ha_url: String::new(),
             mc_profile: String::new(),
@@ -250,15 +246,47 @@ pub struct Config {
 #[serde(default)]
 pub struct Secrets {
     pub obs_password: String,
-    pub discord_client_secret: String,
-    pub discord_access_token: String,
-    pub discord_refresh_token: String,
     pub github_token: String,
     pub ha_token: String,
 }
 
 pub fn act(kind: &str, p: Value) -> Action {
     Action { kind: kind.into(), p: p.as_object().cloned().unwrap_or_default() }
+}
+
+fn read(b: &[u8]) -> serde_json::Result<Config> {
+    let mut v: Value = serde_json::from_slice(b)?;
+    modernize(&mut v);
+    serde_json::from_value(v)
+}
+
+/// Turns actions of older versions into what replaced them, also inside multi actions.
+pub fn modernize(v: &mut Value) {
+    match v {
+        Value::Array(l) => l.iter_mut().for_each(modernize),
+        Value::Object(m) => {
+            match m.get("kind").and_then(Value::as_str) {
+                Some("discord.input") => {
+                    let p = m.get("p").cloned().unwrap_or_default();
+                    let n = p["value"].as_f64().unwrap_or(5.0);
+                    let (kind, k) = match p["mode"].as_str() {
+                        Some("down") => ("mic.down", "step"),
+                        Some("set") => ("mic.set", "value"),
+                        _ => ("mic.up", "step"),
+                    };
+                    m.insert("kind".into(), kind.into());
+                    m.insert("p".into(), serde_json::json!({k: n}));
+                }
+                // Discord has no keybind for this.
+                Some("discord.noise") => {
+                    m.insert("kind".into(), "".into());
+                }
+                _ => {}
+            }
+            m.values_mut().for_each(modernize);
+        }
+        _ => {}
+    }
 }
 
 impl Config {
@@ -372,7 +400,7 @@ impl Store {
     pub fn load(&self) -> Config {
         let path = self.dir.join("config.json");
         let mut cfg = match fs::read(&path) {
-            Ok(b) => serde_json::from_slice::<Config>(&b).unwrap_or_else(|e| {
+            Ok(b) => read(&b).unwrap_or_else(|e| {
                 // Never lose a broken file: keep it next to the new one.
                 eprintln!("config.json is damaged ({e}), starting fresh");
                 let _ = fs::rename(&path, self.dir.join("config.damaged.json"));
@@ -389,10 +417,12 @@ impl Store {
     }
 
     pub fn secrets(&self) -> Secrets {
-        fs::read(self.dir.join("secrets.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Ok(b) = fs::read_to_string(self.dir.join("secrets.json")) else { return Secrets::default() };
+        let s = serde_json::from_str(&b).unwrap_or_default();
+        if b.contains("\"discord_") {
+            let _ = self.save_secrets(&s); // forget the logins of older versions
+        }
+        s
     }
 
     pub fn save_secrets(&self, s: &Secrets) -> io::Result<()> {
@@ -506,5 +536,15 @@ mod tests {
             serde_json::json!({"steps": [{"kind": "flow.toggle", "p": {"a": {"kind": "obs.record"}}}]}),
         );
         assert!(c.uses("obs."));
+    }
+
+    #[test]
+    fn older_discord_actions_become_ones_that_need_no_login() {
+        let c = read(br#"{"settings":{"discord_enabled":true,"discord_client_id":"1"},"profiles":[{"id":"p","pages":[{"id":"g","keys":[
+            {"press":{"kind":"flow.multi","p":{"steps":[{"kind":"discord.input","p":{"mode":"down","value":7}}]}}},
+            {"press":{"kind":"discord.noise"}},{"press":{"kind":"discord.mute"}}]}]}]}"#).unwrap();
+        let k = &c.profiles[0].pages[0].keys;
+        assert_eq!(k[0].as_ref().unwrap().press.p["steps"][0], serde_json::json!({"kind": "mic.down", "p": {"step": 7.0}}));
+        assert_eq!((k[1].as_ref().unwrap().press.kind.as_str(), k[2].as_ref().unwrap().press.kind.as_str()), ("", "discord.mute"));
     }
 }

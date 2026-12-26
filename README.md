@@ -34,14 +34,23 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## Install
 
-Download the file for your system from **Releases**:
+These links always lead to the newest version:
 
 | System | File |
 | --- | --- |
-| Windows 10/11 | `...-setup.exe` |
-| Ubuntu, Debian, Mint | `...amd64.deb` |
-| Fedora, openSUSE | `...x86_64.rpm` |
-| Other Linux | `...AppImage` (click **Set up access** in the app once) |
+| Windows 10/11 | [S10-Studio-setup.exe](https://github.com/Vanquish1905/Streuner-S10-pro-app/releases/latest/download/S10-Studio-setup.exe) |
+| Ubuntu, Debian, Mint | [S10-Studio.deb](https://github.com/Vanquish1905/Streuner-S10-pro-app/releases/latest/download/S10-Studio.deb) |
+| Fedora, openSUSE | [S10-Studio.rpm](https://github.com/Vanquish1905/Streuner-S10-pro-app/releases/latest/download/S10-Studio.rpm) |
+| Other Linux | [S10-Studio.AppImage](https://github.com/Vanquish1905/Streuner-S10-pro-app/releases/latest/download/S10-Studio.AppImage) (click **Set up access** in the app once) |
+
+On Linux, this finds the right file, checks it and installs it:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Vanquish1905/Streuner-S10-pro-app/main/install.sh | sh
+```
+
+An older Windows installer (0.4.0 or later) looks for the newest version by itself and installs that one. Without internet it
+installs its own version, and the app offers the update later.
 
 Close other stream deck programs first, because only one can use the deck. Windows may show a SmartScreen notice, as the
 installer isn't signed: choose **More info > Run anyway**.
@@ -50,24 +59,41 @@ Turn on **Settings > Start with my PC** to have your keys ready after every star
 
 ## Updates
 
-The app tells you when there is a new version, and **Update now** does the rest. The download is checked against GitHub's
+**Update now** installs what is on the `main` branch. The app tells you when there is something new. The download is checked against GitHub's
 checksum and replaces the installed version, without leaving old files behind. Your keys and settings stay.
 
-This needs the repository to be public. While it is private, add a read-only token under
-**Settings > Updates > Private repository**.
+### Branches
 
-### Publishing a new version
+- **`main`** is what everyone gets. Every push is tested, built and published by GitHub Actions, usually within half an hour. If
+  the version in `src-tauri/Cargo.toml` is already published, the next free number is used. Changes to texts only don't build.
+- **`experimental`** is for work that isn't ready. It is never built or published by itself. Merge it into `main` to publish it.
 
-1. Raise `version` in `src-tauri/Cargo.toml` and push to `main`.
-2. Start **Actions > Build > Run workflow** on `main`. It builds all installers and publishes them as a release.
+If a test fails, nothing is published and everyone keeps the version they have.
 
-Nothing is built automatically, because builds of private repositories use up GitHub Actions minutes. You can also build
-on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.3.0`.
+## Discord
 
-## Discord and OBS
+There is no login and no token. The deck presses special keys that no keyboard has, and you tell Discord once what they mean:
 
-**Settings > Discord** and **Settings > OBS Studio** show the few steps each needs. Without a Discord connection, a Discord
-key can press a backup shortcut that you also set in Discord.
+1. In Discord, open **User Settings > Keybinds > Add a Keybind** and choose the action, such as **Toggle Mute**.
+2. Click **Record Keybind** and press the deck key. **Settings > Discord** in the app can also press it for you.
+
+| Function | Key |
+| --- | --- |
+| Toggle Mute | F19 |
+| Toggle Deafen | F18 |
+| Push to Talk | F24 |
+| Push to Mute | F17 |
+| Toggle VAD | Ctrl+Shift+F17 |
+| Toggle Streamer Mode | Ctrl+Shift+F18 |
+| Toggle Overlay | Ctrl+Shift+F19 |
+| Any other | Ctrl+Shift+F24 |
+
+Discord's own volume and opening channels need no setup. Discord doesn't tell other programs whether you are muted, so its keys
+can't show that. **Microphone > Mute** can: it mutes your mic for every program.
+
+## OBS Studio
+
+**Settings > OBS Studio** shows the few steps.
 
 ## Home Assistant
 
@@ -107,6 +133,7 @@ writes, but the manufacturer warns that a failed write can damage a deck. The ot
 
 ## Known limits
 
+- Linux on Wayland: Discord may not hear keybinds while another window is in front.
 - Linux on Wayland: switching profiles by program doesn't work, because Wayland doesn't tell which window is in front.
 - Linux on Wayland: the app can't read the mouse position there, so enter points yourself.
 - The brush drag for Photoshop works on Windows only. GPU load works with NVIDIA cards, and on Linux also with AMD.

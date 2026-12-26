@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { S, call, ownKeys, ownUses, profile, toast } from '../state.svelte';
+  import { S, call, kinds, ownKeys, ownUses, profile, toast } from '../state.svelte';
   import Icon from './Icon.svelte';
   let { value, name, onset }: { value: string; name: string; onset: (v: string) => void } = $props();
   let busy = $state(false);
@@ -7,7 +7,8 @@
   const uses = $derived(ownUses());
   const label = (k: string, i: number) => {
     const by = k === value ? name || undefined : uses.get(k);
-    return `Key ${i + 1} (${k.replace('Own', 'extra ')})${by === undefined ? '' : ` · ${by || 'in use'}`}`;
+    const discord = kinds().some((x) => x.key?.startsWith(k + '|'));
+    return `Key ${i + 1} (${k.replace('Own', 'extra ')})${by === undefined ? (discord ? ' · Discord' : '') : ` · ${by || 'in use'}`}`;
   };
   async function minecraft() {
     busy = true;

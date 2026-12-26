@@ -46,6 +46,9 @@ pub struct Kind {
     pub icon: String,
     #[serde(default)]
     pub icon_on: String,
+    /// The keys a Discord function uses unless the user has other ones.
+    #[serde(default)]
+    pub key: String,
 }
 pub static KINDS: LazyLock<HashMap<String, Kind>> = LazyLock::new(|| {
     let cats: Vec<Category> = serde_json::from_str(CATALOG).expect("catalog");

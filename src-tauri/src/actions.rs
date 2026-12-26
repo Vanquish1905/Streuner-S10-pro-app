@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use crate::{
     config::Action,
-    discord::Cmd as D,
     hub::{Msg, Shared},
     macros::{self, Hold},
     obs::Cmd as O,
@@ -29,6 +28,9 @@ pub fn is_momentary(a: &Action) -> bool {
 fn keys(a: &Action) -> &str {
     if a.kind == "game.own" {
         return a.str("key");
+    }
+    if a.kind.starts_with("discord.") && a.str("keys").is_empty() {
+        return crate::render::KINDS.get(&a.kind).map_or("", |k| &k.key);
     }
     if a.kind.starts_with("pack.") && a.str("keys").is_empty() { a.str("cmd") } else { a.str("keys") }
 }
@@ -67,15 +69,21 @@ fn need<'a>(a: &'a Action, k: &str, what: &str) -> Res<&'a str> {
     }
 }
 
-/// Uses the Discord connection, or the backup shortcut without one.
-fn discord(hub: &Shared, a: &Action, cmd: D) -> Res {
-    if hub.status.lock().unwrap().discord.connected {
-        return hub.discord.send(cmd).map_err(|e| e.to_string());
+/// The desktop app opens its own links without a browser.
+fn channel(a: &Action) -> Res {
+    let link = need(a, "channel", "a channel link")?;
+    let path = link.split_once("/channels/").map(|x| x.1.trim_end_matches('/')).unwrap_or("");
+    let ok = path.contains('/') && path.chars().all(|c| c.is_ascii_digit() || "/@me".contains(c));
+    if !ok {
+        return Err("Paste the channel's link: right-click it in Discord and choose Copy Link".into());
     }
-    match a.str("keys") {
-        "" => Err("Discord is not connected. Set it up in Settings > Discord.".into()),
-        k => os::tap(k),
-    }
+    os::open(&format!("discord://-/channels/{path}"))
+}
+
+/// Discord goes by several names in the list of programs that play sound.
+fn discord_volume(c: Change) -> Res {
+    let hits = ["discord", "discordcanary", "discordptb", "vesktop", "webrtc voiceengine"].map(|n| os::change_app(n, c));
+    if hits.iter().any(|h| h.is_ok()) { Ok(()) } else { Err("Discord is not playing any sound right now".into()) }
 }
 
 fn obs(hub: &Shared, c: O) -> Res {
@@ -100,17 +108,11 @@ pub fn momentary(hub: &Shared, a: &Action, origin: &str, down: bool) -> Res {
         "macro.run" | "key.repeat" => macros::momentary(hub, a, origin, down),
         "mic.ptt" => os::change_level(true, Change::Mute(Some(!down))),
         "mic.ptm" => os::change_level(true, Change::Mute(Some(down))),
-        "discord.ptt" | "discord.ptm" => {
-            if hub.status.lock().unwrap().discord.connected {
-                let mute = down == (a.kind == "discord.ptm");
-                hub.discord.send(D::Mute(Some(mute))).map_err(|e| e.to_string())
-            } else if a.str("keys").is_empty() {
-                if down { discord(hub, a, D::Mute(None)) } else { Ok(()) }
-            } else {
-                os::press(a.str("keys"), down)
-            }
+        _ => {
+            #[cfg(test)]
+            tests::PRESSED.lock().unwrap().push((origin.into(), keys(a).into(), down));
+            os::press(keys(a), down)
         }
-        _ => os::press(keys(a), down),
     }
 }
 
@@ -305,15 +307,11 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "audio.input" => os::set_audio_device(true, need(a, "device", "a device")?),
         "audio.input_next" => next_device(true),
 
-        "discord.mute" => discord(hub, a, D::Mute(switch(a))),
-        "discord.deafen" => discord(hub, a, D::Deaf(switch(a))),
-        "discord.join" => discord(hub, a, D::Voice(Some(need(a, "channel", "a channel ID")?.into()))),
-        "discord.leave" => discord(hub, a, D::Voice(None)),
-        "discord.text" => discord(hub, a, D::Text(need(a, "channel", "a channel ID")?.into())),
-        "discord.input" => discord(hub, a, D::Volume { input: true, change: change(a) }),
-        "discord.output" => discord(hub, a, D::Volume { input: false, change: change(a) }),
-        "discord.noise" => discord(hub, a, D::Noise),
-        "discord.mode" => discord(hub, a, D::Mode),
+        "discord.output" => discord_volume(change(a)),
+        "discord.join" | "discord.text" => channel(a),
+        "discord.mute" | "discord.deafen" | "discord.mode" | "discord.streamer" | "discord.overlay" | "discord.leave" => {
+            os::tap_for(keys(a), GAME_TAP)
+        }
 
         "obs.scene" => {
             obs(hub, O::Request("SetCurrentProgramScene", json!({"sceneName": need(a, "scene", "a scene")?})))
@@ -479,9 +477,20 @@ fn http(a: &Action) -> Res {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::config::act;
+
+    /// What was pressed and released, for the tests of the engine.
+    pub static PRESSED: std::sync::Mutex<Vec<(String, String, bool)>> = std::sync::Mutex::new(vec![]);
+
+    #[test]
+    fn discord_needs_no_setup_on_the_key() {
+        assert_eq!(keys(&act("discord.ptt", json!({}))), "F24|F24");
+        assert_eq!(keys(&act("discord.mute", json!({"keys": "KeyM|M"}))), "KeyM|M", "own keybinds still work");
+        assert!(channel(&act("discord.join", json!({"channel": "12345"}))).is_err());
+        assert!(channel(&act("discord.join", json!({"channel": "https://discord.com/channels/1/2;rm"}))).is_err());
+    }
 
     #[test]
     fn keys_in_turn_go_both_ways() {

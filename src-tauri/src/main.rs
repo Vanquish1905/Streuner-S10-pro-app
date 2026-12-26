@@ -3,7 +3,6 @@
 mod actions;
 mod config;
 mod device;
-mod discord;
 mod engine;
 mod feeds;
 mod ha;
@@ -63,15 +62,13 @@ fn start(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Value {
         "needs_setup": platform::needs_setup(),
         "autostart": app.autolaunch().is_enabled().unwrap_or(false),
         "device_error": *hub.device_error.lock().unwrap(),
-        "services": {"discord": st.discord, "obs": st.obs},
+        "services": {"obs": st.obs},
         "secrets": {
             "obs_password": !s.obs_password.is_empty(),
-            "discord_client_secret": !s.discord_client_secret.is_empty(),
             "github_token": !s.github_token.is_empty(),
             "ha_token": !s.ha_token.is_empty(),
         },
         "update": *pending.0.lock().unwrap(),
-        "redirect": discord::REDIRECT,
     })
 }
 
@@ -84,7 +81,6 @@ fn save_config(hub: Hubs, mut config: Config) -> Res {
         config.active_profile = cur.active_profile.clone();
     }
     let (a, b) = (&cur.settings, &config.settings);
-    let discord = a.discord_enabled != b.discord_enabled || a.discord_client_id != b.discord_client_id;
     let obs = a.obs_enabled != b.obs_enabled || a.obs_host != b.obs_host || a.obs_port != b.obs_port;
     if *cur == config {
         return Ok(());
@@ -98,9 +94,6 @@ fn save_config(hub: Hubs, mut config: Config) -> Res {
     if renamed {
         let _ = mc::update(&hub.cfg.read().unwrap().clone());
     }
-    if discord {
-        let _ = hub.discord.send(discord::Cmd::Reconnect { authorize: false });
-    }
     if obs {
         let _ = hub.obs.send(obs::Cmd::Reconnect);
     }
@@ -113,7 +106,6 @@ fn set_secret(hub: Hubs, name: String, value: String) -> Res {
     let value = value.trim().to_string();
     match name.as_str() {
         "obs_password" => s.obs_password = value,
-        "discord_client_secret" => s.discord_client_secret = value,
         "github_token" => s.github_token = value,
         "ha_token" => s.ha_token = value,
         _ => return Err("unknown setting".into()),
@@ -148,15 +140,10 @@ fn ha_entities(hub: Hubs) -> Res<Vec<ha::Entity>> {
     ha::entities(&hub)
 }
 
-#[tauri::command]
-fn discord_connect(hub: Hubs) -> Res {
-    hub.discord.send(discord::Cmd::Reconnect { authorize: true }).map_err(text)
-}
-
-/// The only web page the GUI itself opens.
+/// Presses a shortcut for the user, so that another program can record it.
 #[tauri::command(async)]
-fn open_link() -> Res {
-    platform::open("https://discord.com/developers/applications")
+fn send_keys(keys: String) -> Res {
+    platform::tap_for(&keys, 120)
 }
 
 #[tauri::command]
@@ -330,7 +317,9 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
         let ext = if name.ends_with(".svg") { "svg" } else { "png" };
         body = body.replace(&format!("file:{name}"), &add_picture(&hub, &bytes, ext)?);
     }
-    let mut p: Profile = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
+    let mut body: Value = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
+    config::modernize(&mut body);
+    let mut p: Profile = serde_json::from_value(body).map_err(|_| "This profile file is damaged")?;
     p.id = format!("p{}", std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis()));
     let probe = Config { profiles: vec![p.clone()], ..Default::default() };
     let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text", "text.line", "game.chat", "macro.run", "info.command", "clip.fthr", "ha."].iter().any(|k| probe.uses(k));
@@ -408,7 +397,6 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
     store.sweep_assets(&cfg);
     let (tx, rx) = channel();
     let (deck, deck_rx) = channel();
-    let (dc, dc_rx) = channel();
     let (ob, ob_rx) = channel();
     let (so, so_rx) = channel();
     let handle = app.clone();
@@ -423,7 +411,6 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
         gui: false.into(),
         tx,
         deck,
-        discord: dc,
         obs: ob,
         sound: so,
         emit: Box::new(move |name, v| {
@@ -437,8 +424,6 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
     go("engine", Box::new(move || engine.run(rx)))?;
     let h = hub.clone();
     go("deck", Box::new(move || device::run(h, deck_rx)))?;
-    let h = hub.clone();
-    go("discord", Box::new(move || discord::run(h, dc_rx)))?;
     let h = hub.clone();
     go("obs", Box::new(move || obs::run(h, ob_rx)))?;
     let h = hub.clone();
@@ -459,22 +444,40 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
 
 fn watch_updates(app: AppHandle) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(20));
+        // Opened by the user, or started with the PC, which may still be connecting to the internet.
+        let background = std::env::args().any(|a| a == "--background");
+        std::thread::sleep(Duration::from_secs(if background { 20 } else { 2 }));
         loop {
             let hub = app.state::<Shared>();
+            let mut wait = 6 * 3600;
             if hub.cfg.read().unwrap().settings.auto_update {
                 let token = hub.secrets.lock().unwrap().github_token.clone();
-                if let Ok(Some(u)) = update::check(&token) {
-                    hub.event("update", json!(u));
-                    *app.state::<Pending>().0.lock().unwrap() = Some(u);
+                match update::check(&token) {
+                    Ok(Some(u)) => {
+                        hub.event("update", json!(u));
+                        *app.state::<Pending>().0.lock().unwrap() = Some(u);
+                    }
+                    Ok(None) => {}
+                    Err(_) => wait = 900,
                 }
             }
-            std::thread::sleep(Duration::from_secs(12 * 3600));
+            std::thread::sleep(Duration::from_secs(wait));
         }
     });
 }
 
 fn main() {
+    // The Windows installer asks for a newer version this way before it finishes.
+    let args: Vec<String> = std::env::args().collect();
+    if let [_, a, to] = &args[..] {
+        if a == "--fetch-latest" {
+            std::process::exit(match update::fetch_newer(std::path::Path::new(to)) {
+                Ok(true) => 0,
+                Ok(false) => 2,
+                Err(_) => 1,
+            });
+        }
+    }
     #[cfg(target_os = "linux")]
     if std::path::Path::new("/proc/driver/nvidia").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
         // Avoids an empty window with NVIDIA's driver.
@@ -488,7 +491,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Pending::default())
         .invoke_handler(tauri::generate_handler![
-            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
+            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
             use_favicon, import_picture, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update

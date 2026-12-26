@@ -710,7 +710,6 @@ impl Engine {
         let text = |s: String| Live { big: Some(s), ..Default::default() };
         let ask = || st.feeds.get(&feeds::key(a)).cloned();
         let now = chrono::Local::now();
-        let d = &st.discord;
         let o = &st.obs;
         match a.kind.as_str() {
             "vol.mute" => lit(st.out.muted),
@@ -764,10 +763,6 @@ impl Engine {
                 let v = self.counters.get(&counter_name(a, origin)).copied().unwrap_or(0.0);
                 Live { big: Some(v.to_string()), ..Default::default() }
             }
-            "discord.mute" | "discord.ptt" | "discord.ptm" => lit(d.mute || d.deaf),
-            "discord.deafen" => lit(d.deaf),
-            "discord.noise" => lit(d.noise),
-            "discord.mode" => lit(d.push_to_talk),
             "obs.scene" => lit(o.connected && o.scene == a.str("scene")),
             "obs.record" => lit(o.recording),
             "obs.pause" => lit(o.paused),
@@ -1015,7 +1010,6 @@ mod tests {
         deck: Arc<Mutex<FakeDeck>>,
         events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         obs: Receiver<crate::obs::Cmd>,
-        discord: Receiver<crate::discord::Cmd>,
     }
 
     impl Drop for Rig {
@@ -1043,14 +1037,13 @@ mod tests {
         cfg.normalize();
         let (tx, rx) = channel();
         let (deck_tx, deck_rx) = channel();
-        let (dtx, discord) = channel();
         let (otx, obs) = channel();
         let events = Arc::new(Mutex::new(vec![]));
         let ev = events.clone();
         let hub = Arc::new(Hub {
             cfg: RwLock::new(cfg), secrets: Default::default(), renderer: Renderer::new(store.clone()), store,
             status: Default::default(), device: Default::default(), device_error: Default::default(),
-            gui: AtomicBool::new(true), tx, deck: deck_tx, discord: dtx, obs: otx, sound: channel().0,
+            gui: AtomicBool::new(true), tx, deck: deck_tx, obs: otx, sound: channel().0,
             emit: Box::new(move |n, v| ev.lock().unwrap().push((n.into(), v))),
         });
         let e = Engine::new(hub.clone());
@@ -1059,7 +1052,7 @@ mod tests {
         let mut port = deck.clone();
         std::thread::spawn(move || crate::device::write_loop(&mut port, &deck_rx, &AtomicBool::new(false)));
         hub.send(Msg::Device(Some(DeviceInfo { name: "t".into(), serial: "".into(), firmware: "".into(), id: "".into() })));
-        let r = Rig { hub, deck, events, obs, discord };
+        let r = Rig { hub, deck, events, obs };
         r.until("first drawing", |r| r.deck.lock().unwrap().tiles.len() == TILES);
         r
     }
@@ -1168,7 +1161,7 @@ mod tests {
         let r = rig("multi", |c, _| {
             c.profiles[0].pages[0].keys[0] = key("flow.multi", json!({"steps": [
                 {"kind": "obs.scene", "p": {"scene": "A"}}, {"kind": "flow.delay", "p": {"ms": 20}}, {"kind": "obs.stream"}]}));
-            c.profiles[0].pages[0].keys[1] = key("discord.mute", json!({}));
+            c.profiles[0].pages[0].keys[1] = key("web.open", json!({}));
         });
         let normal = r.tile(1);
         r.tap(1);
@@ -1182,23 +1175,27 @@ mod tests {
         assert!(matches!(next(), crate::obs::Cmd::Request("ToggleStream", _)));
     }
 
+    /// Everything pressed so far on a page with this name.
+    fn pressed(page: &str) -> Vec<bool> {
+        let all = actions::tests::PRESSED.lock().unwrap();
+        all.iter().filter(|p| p.0.contains(page)).map(|p| p.2).collect()
+    }
+
     #[test]
-    fn discord_push_to_talk_follows_the_finger() {
-        let r = rig("ptt", |c, _| c.profiles[0].pages[0].keys[0] = key("discord.ptt", json!({})));
-        r.hub.update(|s| s.discord.connected = true);
-        let next = || match r.discord.recv_timeout(Duration::from_secs(3)) {
-            Ok(crate::discord::Cmd::Mute(m)) => m,
-            x => panic!("{x:?}"),
-        };
+    fn push_to_talk_follows_the_finger() {
+        let r = rig("ptt", |c, _| {
+            c.profiles[0].pages[0].id = "ptt-page".into();
+            c.profiles[0].pages[0].keys[0] = key("discord.ptt", json!({}));
+        });
         r.send(Input::Key { i: 0, down: true });
-        assert_eq!(next(), Some(false));
+        r.until("talks", |_| pressed("ptt-page") == [true]);
         r.send(Input::Key { i: 0, down: false });
-        assert_eq!(next(), Some(true));
-        // Unplugged while held: the mic must close.
+        r.until("stops", |_| pressed("ptt-page") == [true, false]);
+        // Unplugged while held: the key must come up.
         r.send(Input::Key { i: 0, down: true });
-        assert_eq!(next(), Some(false));
+        r.until("talks again", |_| pressed("ptt-page").len() == 3);
         r.hub.send(Msg::Device(None));
-        assert_eq!(next(), Some(true));
+        r.until("stops when unplugged", |_| pressed("ptt-page") == [true, false, true, false]);
     }
 
     #[test]
@@ -1229,16 +1226,15 @@ mod tests {
 
     #[test]
     fn quick_taps_never_leave_it_pressed() {
-        let r = rig("quick", |c, _| c.profiles[0].pages[0].keys[0] = key("discord.ptt", json!({})));
-        r.hub.update(|s| s.discord.connected = true);
+        let r = rig("quick", |c, _| {
+            c.profiles[0].pages[0].id = "quick-page".into();
+            c.profiles[0].pages[0].keys[0] = key("discord.ptt", json!({}));
+        });
         for _ in 0..12 {
             r.tap(0);
         }
-        for n in 0..24 {
-            let muted = n % 2 == 1; // talking first, then muted again
-            let c = r.discord.recv_timeout(Duration::from_secs(3)).unwrap();
-            assert!(matches!(c, crate::discord::Cmd::Mute(Some(m)) if m == muted), "{n}: {c:?}");
-        }
+        r.until("all taps", |_| pressed("quick-page").len() == 24);
+        assert!(pressed("quick-page").chunks(2).all(|c| c == [true, false]));
     }
 
     #[test]

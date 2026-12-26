@@ -11,7 +11,7 @@ use std::sync::{
 
 use crate::{
     config::{Action, Config, Secrets, Store},
-    device, discord, obs,
+    device, obs,
     platform::Level,
     protocol::Input,
     render::{Live, Renderer},
@@ -24,7 +24,6 @@ pub struct Status {
     pub mic: Level,
     pub cpu: f32,
     pub ram: f32,
-    pub discord: discord::State,
     pub obs: obs::State,
     /// Answers for live tiles, by `feeds::key`.
     pub feeds: BTreeMap<String, Live>,
@@ -74,7 +73,6 @@ pub struct Hub {
     pub gui: AtomicBool,
     pub tx: Sender<Msg>,
     pub deck: Sender<device::Out>,
-    pub discord: Sender<discord::Cmd>,
     pub obs: Sender<obs::Cmd>,
     pub sound: Sender<sound::Cmd>,
     #[allow(clippy::type_complexity)]
@@ -94,11 +92,11 @@ impl Hub {
         if *s == old {
             return;
         }
-        let services = s.discord != old.discord || s.obs != old.obs;
-        let (d, o) = (json!(s.discord), json!(s.obs));
+        let services = s.obs != old.obs;
+        let o = json!(s.obs);
         drop(s);
         if services {
-            self.event("services", json!({"discord": d, "obs": o}));
+            self.event("services", json!({"obs": o}));
         }
         self.send(Msg::Refresh);
     }

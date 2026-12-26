@@ -73,8 +73,8 @@
 
 {#if kind?.desc}<p class="dim small">{kind.desc}</p>{/if}
 {#if action.kind === 'game.own' && tile && !tile.title}<p class="note">Type a title above, such as Map. It is also the name of this key.</p>{/if}
-{#if action.kind.startsWith('discord.') && !S.services.discord.connected}
-  <p class="note">Discord isn't connected yet. <button class="link" onclick={() => (S.settings = 'discord')}>Connect it</button> to control it directly.</p>
+{#if kind?.bind}
+  <p class="note">Once per PC: in Discord's settings, open <b>Keybinds</b>, add <b>{kind.bind}</b>, click <b>Record</b> and press this deck key. <button class="link" onclick={() => (S.settings = 'discord')}>Show me how</button></p>
 {:else if action.kind.startsWith('obs.') && !S.services.obs.connected}
   <p class="note">OBS isn't connected yet. <button class="link" onclick={() => (S.settings = 'obs')}>Connect it</button></p>
 {/if}

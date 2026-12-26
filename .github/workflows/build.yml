@@ -1,8 +1,11 @@
-# Tests and builds the installers, but ONLY when started by hand (Actions > Build > Run workflow),
-# so that it never uses up GitHub Actions minutes by itself.
-# Started on main, it also publishes a release if the version in src-tauri/Cargo.toml has none yet.
+# main is what everyone gets through "Update now": every push to it is tested, built and published as a new version.
+# Other branches, such as experimental, are never built by themselves. Start it by hand there to only test and build.
+# Standard runners are free for public repositories. If this one ever becomes private, nothing is built.
 name: Build
 on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**", "install.sh"]
   workflow_dispatch:
 
 permissions:
@@ -13,8 +16,28 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # The version in src-tauri/Cargo.toml, or the next free number if that one is already published.
+  version:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          mine=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)
+          last=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V | tail -1)
+          if [ -n "$last" ] && [ "$(printf '%s\n' "$mine" "$last" | sort -V | tail -1)" = "$last" ]; then
+            mine="${last%.*}.$((${last##*.} + 1))"
+          fi
+          echo "version=$mine" | tee -a "$GITHUB_OUTPUT"
+
   # Tests and installers run side by side; both must succeed before a release.
   build:
+    needs: version
     name: ${{ matrix.job }} (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -48,6 +71,10 @@ jobs:
         run: cargo test --locked
         working-directory: src-tauri
       - if: matrix.job == 'installer'
+        name: Set the version
+        shell: bash
+        run: sed -i '0,/^version = .*/s//version = "${{ needs.version.outputs.version }}"/' src-tauri/Cargo.toml
+      - if: matrix.job == 'installer'
         run: npx tauri build --bundles ${{ runner.os == 'Windows' && 'nsis' || 'deb,rpm,appimage' }}
       - if: matrix.job == 'installer' && runner.os == 'Windows'
         name: Install, start, update and remove
@@ -75,7 +102,7 @@ jobs:
             src-tauri/target/release/bundle/nsis/*-setup.exe
 
   release:
-    needs: build
+    needs: [version, build]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -83,18 +110,17 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - id: v
-        run: |
-          tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -1)"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          gh release view "$tag" >/dev/null 2>&1 && echo "new=no" >> "$GITHUB_OUTPUT" || echo "new=yes" >> "$GITHUB_OUTPUT"
-      - if: steps.v.outputs.new == 'yes'
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          path: out
+          path: in
           pattern: installer-*
-      - if: steps.v.outputs.new == 'yes'
-        run: |
-          mapfile -d '' files < <(find out -type f -print0)
-          gh release create "${{ steps.v.outputs.tag }}" --target "$GITHUB_SHA" --generate-notes "${files[@]}"
+      # Names without a version, so that the download links always lead to the newest one.
+      - run: |
+          mkdir out
+          for f in "-setup.exe" ".deb" ".rpm" ".AppImage"; do
+            find in -name "*$f" -exec cp {} "out/S10-Studio$f" \;
+            test -s "out/S10-Studio$f"
+          done
+          (cd out && sha256sum S10-Studio* > SHA256SUMS.txt)
+          gh release create "v${{ needs.version.outputs.version }}" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "S10 Studio ${{ needs.version.outputs.version }}" --generate-notes --latest

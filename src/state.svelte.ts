@@ -22,10 +22,11 @@ export type FieldDef = {
 };
 export type Kind = {
   kind: string; name: string; icon: string; icon_on?: string; desc?: string; fields: FieldDef[]; dial?: boolean; step_only?: boolean;
+  /** What Discord calls this function in its keybind list, and the keys for it. */
+  bind?: string; key?: string;
 };
 export type Category = { name: string; icon: string; actions: Kind[] };
 export type Sel = { type: 'key' | 'strip' | 'dial'; i: number };
-type Discord = { connected: boolean; user: string; error: string };
 type Obs = { connected: boolean; error: string; scenes: string[]; inputs: Record<string, boolean> };
 export type Update = { version: string; notes: string; size: number };
 
@@ -40,13 +41,12 @@ export const S = $state({
   sel: null as Sel | null,
   device: null as null | { name: string; serial: string; firmware: string; id: string },
   deviceError: '',
-  services: { discord: {} as Discord, obs: {} as Obs },
+  services: { obs: {} as Obs },
   secrets: {} as Record<string, boolean>,
   autostart: false,
   needsSetup: false,
   linux: false,
   version: '',
-  redirect: '',
   update: null as Update | null,
   progress: -1,
   toasts: [] as { id: number; text: string; good: boolean }[],
@@ -73,7 +73,8 @@ export const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
 export function ownKeys(): string[] {
   const f = Array.from({ length: 12 }, (_, i) => `F${i + 13}`);
   const extra = Array.from({ length: 8 }, (_, i) => `Own${i + 1}`);
-  const taken = S.linux ? ['F13', 'F20', 'F21', 'F22', 'F23'] : [];
+  // The keys for Discord also come last, see actions.json.
+  const taken = ['F17', 'F18', 'F19', 'F24', ...(S.linux ? ['F13', 'F20', 'F21', 'F22', 'F23'] : [])];
   return [...f.filter((k) => !taken.includes(k)), ...extra, ...taken];
 }
 /** Own keys of this profile and what they are called. */
@@ -333,7 +334,7 @@ export async function boot() {
   S.page ||= profile().pages[0].id;
   Object.assign(S, {
     services: s.services, secrets: s.secrets, autostart: s.autostart, needsSetup: s.needs_setup, linux: s.linux,
-    version: s.version, update: s.update, deviceError: s.device_error, redirect: s.redirect, ready: true,
+    version: s.version, update: s.update, deviceError: s.device_error, ready: true,
   });
   icons.all = JSON.parse(await invoke<string>('icon_library'));
 }
