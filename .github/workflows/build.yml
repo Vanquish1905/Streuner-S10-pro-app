@@ -15,15 +15,14 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
+  # Tests and installers run side by side; both must succeed before a release.
   build:
+    name: ${{ matrix.job }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-22.04 # old on purpose: the packages then also run on older systems
-            bundles: deb,rpm,appimage
-          - os: windows-latest
-            bundles: nsis
+        os: [ubuntu-22.04, windows-latest] # the old Ubuntu is on purpose: packages then also run on older systems
+        job: [test, installer]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
@@ -41,15 +40,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          key: ${{ matrix.job }}
       - run: npm ci
-      - run: npm run check
-      - run: npm run build
-      - run: cargo test --locked
+      - if: matrix.job == 'test'
+        run: npm run check
+      - if: matrix.job == 'test'
+        run: npm run build
+      - if: matrix.job == 'test'
+        run: cargo test --locked
         working-directory: src-tauri
-      - run: npx tauri build --bundles ${{ matrix.bundles }}
-      - uses: actions/upload-artifact@v4
+      - if: matrix.job == 'installer'
+        run: npx tauri build --bundles ${{ runner.os == 'Windows' && 'nsis' || 'deb,rpm,appimage' }}
+      - if: matrix.job == 'installer' && runner.os == 'Windows'
+        name: Install, start, update and remove
+        run: ./scripts/smoke-windows.ps1
+      - if: matrix.job == 'installer' && runner.os == 'Linux'
+        name: Install, start and remove
+        run: bash scripts/smoke-linux.sh
+      - if: always() && matrix.job == 'installer'
+        uses: actions/upload-artifact@v4
         with:
-          name: ${{ runner.os }}
+          name: screenshot-${{ runner.os }}
+          path: screenshot.png
+          if-no-files-found: ignore
+      - if: matrix.job == 'installer'
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ runner.os }}
           if-no-files-found: error
           path: |
             src-tauri/target/release/bundle/deb/*.deb
@@ -76,6 +93,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: out
+          pattern: installer-*
       - if: steps.v.outputs.new == 'yes'
         run: |
           mapfile -d '' files < <(find out -type f -print0)

@@ -17,7 +17,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
 - **Pictures for the whole deck**: startup screen, PC locked, deck not in use, and behind the keys of any page
 - **Profiles, pages and folders**, with automatic switching by program, undo, copy and paste, import and export
-- **Light**: the window is only loaded while it is open; in the background a single small process keeps running
+- **Light**: the window is only loaded while it is open; in the background only the small Rust engine works
 
 ## Install
 

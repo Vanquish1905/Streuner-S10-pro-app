@@ -496,6 +496,13 @@ fn main() {
         .on_window_event(|w, e| {
             if let WindowEvent::Destroyed = e {
                 w.state::<Shared>().gui.store(false, Ordering::Relaxed);
+                // Hand the memory the window needed back to the system.
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(1));
+                    // SAFETY: plain libc call without arguments that could be invalid.
+                    unsafe { libc::malloc_trim(0) };
+                });
             }
         })
         .build(tauri::generate_context!())
