@@ -1,0 +1,27 @@
+{
+  "name": "s10-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "icons": "node scripts/build-icons.mjs",
+    "dev": "vite",
+    "build": "vite build",
+    "check": "node scripts/check-icons.mjs && svelte-check --tsconfig ./tsconfig.json --compiler-warnings \"class_directive_deprecated:ignore,const_tag_deprecated:ignore,action_deprecated:ignore\"",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^6.0.0",
+    "@sveltejs/vite-plugin-svelte": "^6.2.4",
+    "@tauri-apps/cli": "^2.13.1",
+    "lucide-static": "^1.96.0",
+    "simple-icons": "^16.41.0",
+    "svelte": "^5.63.0",
+    "svelte-check": "^4.8.2",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.8"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0"
+  }
+}

@@ -1,0 +1,112 @@
+[
+{"name":"Open","icon":"rocket","actions":[
+  {"kind": "app.open", "name": "Open app", "icon": "app-window", "fields": [{"k": "app", "label": "App", "type": "app"}, {"k": "args", "label": "Extra arguments", "type": "text", "advanced": true}], "desc": "Start any program on this PC. Uses the app's own icon."},
+  {"kind": "web.open", "name": "Open website", "icon": "globe", "fields": [{"k": "url", "label": "Address", "type": "url"}], "desc": "Opens in your browser. The site's logo becomes the icon."},
+  {"kind": "file.open", "name": "Open file", "icon": "file", "fields": [{"k": "path", "label": "File", "type": "file"}]},
+  {"kind": "folder.open", "name": "Open folder on PC", "icon": "folder-open", "fields": [{"k": "path", "label": "Folder", "type": "folder"}]},
+  {"kind": "cmd.run", "name": "Run command", "icon": "terminal", "fields": [{"k": "cmd", "label": "Command", "type": "textarea"}], "desc": "Runs in the background with your normal user rights."},
+  {"kind": "app.close", "name": "Close app", "icon": "circle-x", "fields": [{"k": "name", "label": "Program name", "type": "text", "help": "For example: firefox"}, {"k": "force", "label": "Force quit", "type": "bool"}]}
+]},
+{"name":"Keyboard & mouse","icon":"keyboard","actions":[
+  {"kind": "key.hotkey", "name": "Shortcut", "icon": "keyboard", "fields": [{"k": "keys", "label": "Shortcut", "type": "hotkey"}, {"k": "hold", "label": "Keep pressed while I hold the key", "type": "bool"}], "desc": "Any key combination, for example Ctrl+Shift+M."},
+  {"kind": "key.switch", "name": "Shortcut switch", "icon": "arrow-left-right", "fields": [{"k": "keys", "label": "First press", "type": "hotkey"}, {"k": "keys2", "label": "Second press", "type": "hotkey"}], "desc": "Alternates between two shortcuts.", "icon_on": "arrow-right-left"},
+  {"kind": "key.text", "name": "Type text", "icon": "text-cursor-input", "fields": [{"k": "text", "label": "Text", "type": "textarea"}, {"k": "enter", "label": "Press Enter afterwards", "type": "bool"}]},
+  {"kind": "mouse.click", "name": "Mouse click", "icon": "mouse-pointer-click", "fields": [{"k": "button", "label": "Button", "type": "select", "default": "left", "options": [["left", "Left"], ["right", "Right"], ["middle", "Middle"], ["double", "Double click"]]}]},
+  {"kind": "mouse.scroll", "name": "Scroll", "icon": "mouse", "fields": [{"k": "dir", "label": "Direction", "type": "select", "default": "down", "options": [["up", "Up"], ["down", "Down"], ["left", "Left"], ["right", "Right"]]}, {"k": "amount", "label": "Lines", "type": "number", "default": 3, "min": 1, "max": 30}]}
+]},
+{"name":"Media","icon":"eighth-notes","actions":[
+  {"kind": "media.play", "name": "Play / pause", "icon": "play", "fields": []},
+  {"kind": "media.next", "name": "Next track", "icon": "skip-forward", "fields": []},
+  {"kind": "media.prev", "name": "Previous track", "icon": "skip-back", "fields": []},
+  {"kind": "media.stop", "name": "Stop", "icon": "square", "fields": []},
+  {"kind": "sound.play", "name": "Play sound", "icon": "audio-lines", "fields": [{"k": "path", "label": "Sound file", "type": "sound"}, {"k": "volume", "label": "Volume (%)", "type": "number", "default": 80, "min": 0, "max": 100}, {"k": "restart", "label": "Pressing again", "type": "select", "default": "restart", "options": [["restart", "Starts over"], ["stop", "Stops it"], ["overlap", "Plays on top"]]}], "desc": "Your own soundboard: MP3, WAV, OGG or FLAC."},
+  {"kind": "sound.stop", "name": "Stop all sounds", "icon": "volume-off", "fields": []}
+]},
+{"name":"Sound","icon":"volume-2","actions":[
+  {"kind": "vol.mute", "name": "Mute sound", "icon": "volume-2", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "toggle", "options": [["toggle", "Switch on/off"], ["on", "Always mute"], ["off", "Always unmute"]]}], "icon_on": "volume-x"},
+  {"kind": "vol.up", "name": "Volume up", "icon": "volume-2", "fields": [{"k": "step", "label": "Step (%)", "type": "number", "default": 2, "min": 1, "max": 50}], "dial": true},
+  {"kind": "vol.down", "name": "Volume down", "icon": "volume-1", "fields": [{"k": "step", "label": "Step (%)", "type": "number", "default": 2, "min": 1, "max": 50}], "dial": true},
+  {"kind": "vol.set", "name": "Set volume", "icon": "volume-2", "fields": [{"k": "value", "label": "Level (%)", "type": "number", "default": 50, "min": 0, "max": 100}]},
+  {"kind": "vol.app", "name": "App volume", "icon": "sliders-vertical", "fields": [{"k": "app", "label": "App", "type": "audio_app"}, {"k": "mode", "label": "What it does", "type": "select", "default": "up", "options": [["up", "Louder"], ["down", "Quieter"], ["mute", "Mute on/off"], ["set", "Set level"]]}, {"k": "value", "label": "Percent", "type": "number", "default": 5, "min": 0, "max": 100}], "desc": "Changes only one program, like your game or Spotify.", "dial": true},
+  {"kind": "audio.output", "name": "Choose speakers", "icon": "speaker", "fields": [{"k": "device", "label": "Device", "type": "audio_out"}]},
+  {"kind": "audio.output_next", "name": "Next speakers / headset", "icon": "headphones", "fields": [], "desc": "Cycles through all outputs."}
+]},
+{"name":"Microphone","icon":"mic","actions":[
+  {"kind": "mic.mute", "name": "Mute microphone", "icon": "mic", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "toggle", "options": [["toggle", "Switch on/off"], ["on", "Always mute"], ["off", "Always unmute"]]}], "desc": "Mutes for every app. The key turns red while muted.", "icon_on": "mic-off"},
+  {"kind": "mic.ptt", "name": "Push to talk", "icon": "mic", "fields": [], "desc": "The mic is only on while you hold the key.", "icon_on": "mic-off"},
+  {"kind": "mic.ptm", "name": "Push to mute", "icon": "mic", "fields": [], "desc": "Cough button: mutes while you hold the key.", "icon_on": "mic-off"},
+  {"kind": "mic.up", "name": "Mic louder", "icon": "mic", "fields": [{"k": "step", "label": "Step (%)", "type": "number", "default": 2, "min": 1, "max": 50}], "dial": true},
+  {"kind": "mic.down", "name": "Mic quieter", "icon": "mic", "fields": [{"k": "step", "label": "Step (%)", "type": "number", "default": 2, "min": 1, "max": 50}], "dial": true},
+  {"kind": "mic.set", "name": "Set mic level", "icon": "mic", "fields": [{"k": "value", "label": "Level (%)", "type": "number", "default": 50, "min": 0, "max": 100}]},
+  {"kind": "audio.input", "name": "Choose microphone", "icon": "mic-vocal", "fields": [{"k": "device", "label": "Device", "type": "audio_in"}]},
+  {"kind": "audio.input_next", "name": "Next microphone", "icon": "mic-vocal", "fields": []}
+]},
+{"name":"Discord","icon":"brand:discord","actions":[
+  {"kind": "discord.mute", "name": "Discord mute", "icon": "mic", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "toggle", "options": [["toggle", "Switch on/off"], ["on", "Always mute"], ["off", "Always unmute"]]}, {"k": "keys", "label": "Backup shortcut", "type": "hotkey", "help": "Sent when Discord isn't connected in Settings. Set the same keybind in Discord."}], "desc": "Mutes you in Discord only and shows the real state.", "icon_on": "mic-off"},
+  {"kind": "discord.deafen", "name": "Discord deafen", "icon": "headphones", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "toggle", "options": [["toggle", "Switch on/off"], ["on", "Always deafen"], ["off", "Always undeafen"]]}, {"k": "keys", "label": "Backup shortcut", "type": "hotkey", "help": "Sent when Discord isn't connected in Settings. Set the same keybind in Discord."}], "icon_on": "headphone-off"},
+  {"kind": "discord.ptt", "name": "Discord push to talk", "icon": "mic", "fields": [{"k": "keys", "label": "Backup shortcut", "type": "hotkey", "help": "Sent when Discord isn't connected in Settings. Set the same keybind in Discord."}], "desc": "Unmuted only while held.", "icon_on": "mic-off"},
+  {"kind": "discord.ptm", "name": "Discord push to mute", "icon": "mic", "fields": [{"k": "keys", "label": "Backup shortcut", "type": "hotkey", "help": "Sent when Discord isn't connected in Settings. Set the same keybind in Discord."}], "icon_on": "mic-off"},
+  {"kind": "discord.join", "name": "Join voice channel", "icon": "phone-call", "fields": [{"k": "channel", "label": "Channel ID", "type": "text", "help": "In Discord: right-click the channel > Copy Channel ID (needs Developer Mode)."}]},
+  {"kind": "discord.leave", "name": "Leave voice channel", "icon": "phone-off", "fields": []},
+  {"kind": "discord.text", "name": "Open text channel", "icon": "hash", "fields": [{"k": "channel", "label": "Channel ID", "type": "text", "help": "In Discord: right-click the channel > Copy Channel ID (needs Developer Mode)."}]},
+  {"kind": "discord.input", "name": "Discord mic volume", "icon": "mic", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "up", "options": [["up", "Louder"], ["down", "Quieter"], ["set", "Set level"]]}, {"k": "value", "label": "Percent", "type": "number", "default": 5, "min": 0, "max": 100}], "dial": true},
+  {"kind": "discord.output", "name": "Discord sound volume", "icon": "volume-2", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "up", "options": [["up", "Louder"], ["down", "Quieter"], ["set", "Set level"]]}, {"k": "value", "label": "Percent", "type": "number", "default": 5, "min": 0, "max": 200}], "dial": true},
+  {"kind": "discord.noise", "name": "Noise suppression", "icon": "audio-waveform", "fields": [], "icon_on": "audio-waveform"},
+  {"kind": "discord.mode", "name": "Voice activity / push to talk", "icon": "toggle-left", "fields": [], "desc": "Switches Discord's input mode.", "icon_on": "toggle-right"}
+]},
+{"name":"OBS Studio","icon":"brand:obsstudio","actions":[
+  {"kind": "obs.scene", "name": "Switch scene", "icon": "clapperboard", "fields": [{"k": "scene", "label": "Scene", "type": "obs_scene"}], "desc": "Lights up while the scene is live.", "icon_on": "clapperboard"},
+  {"kind": "obs.record", "name": "Record", "icon": "circle", "fields": [], "icon_on": "circle-stop"},
+  {"kind": "obs.pause", "name": "Pause recording", "icon": "pause", "fields": [], "icon_on": "play"},
+  {"kind": "obs.stream", "name": "Stream", "icon": "radio", "fields": [], "icon_on": "radio"},
+  {"kind": "obs.replay", "name": "Replay buffer", "icon": "rotate-ccw", "fields": [], "icon_on": "rotate-ccw"},
+  {"kind": "obs.replay_save", "name": "Save replay", "icon": "save", "fields": []},
+  {"kind": "obs.vcam", "name": "Virtual camera", "icon": "camera", "fields": [], "icon_on": "camera"},
+  {"kind": "obs.mute", "name": "Mute source", "icon": "mic", "fields": [{"k": "source", "label": "Audio source", "type": "obs_input"}], "icon_on": "mic-off"},
+  {"kind": "obs.source", "name": "Show / hide source", "icon": "eye", "fields": [{"k": "scene", "label": "Scene", "type": "obs_scene"}, {"k": "source", "label": "Source name", "type": "text"}]},
+  {"kind": "obs.studio", "name": "Studio mode", "icon": "columns-2", "fields": [], "icon_on": "columns-2"},
+  {"kind": "obs.transition", "name": "Run transition", "icon": "blend", "fields": []}
+]},
+{"name":"Deck","icon":"layout-grid","actions":[
+  {"kind": "folder.enter", "name": "Folder", "icon": "folder", "fields": [{"k": "page", "label": "Folder", "type": "folder_page"}], "desc": "A page of its own behind one key."},
+  {"kind": "folder.back", "name": "Back", "icon": "corner-up-left", "fields": []},
+  {"kind": "page.next", "name": "Next page", "icon": "chevron-right", "fields": [], "dial": true},
+  {"kind": "page.prev", "name": "Previous page", "icon": "chevron-left", "fields": [], "dial": true},
+  {"kind": "page.first", "name": "First page", "icon": "house", "fields": []},
+  {"kind": "page.goto", "name": "Go to page", "icon": "sticky-note", "fields": [{"k": "page", "label": "Page", "type": "page"}]},
+  {"kind": "profile.goto", "name": "Switch profile", "icon": "layers", "fields": [{"k": "profile", "label": "Profile", "type": "profile"}]},
+  {"kind": "deck.brightness", "name": "Deck brightness", "icon": "sun", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "up", "options": [["up", "Brighter"], ["down", "Darker"], ["set", "Set level"]]}, {"k": "value", "label": "Percent", "type": "number", "default": 10, "min": 1, "max": 100}], "dial": true},
+  {"kind": "deck.sleep", "name": "Deck display off", "icon": "moon", "fields": [], "desc": "Any key wakes it again."}
+]},
+{"name":"System","icon":"monitor","actions":[
+  {"kind": "sys.lock", "name": "Lock PC", "icon": "lock", "fields": []},
+  {"kind": "sys.sleep", "name": "Sleep", "icon": "moon", "fields": []},
+  {"kind": "sys.shutdown", "name": "Shut down", "icon": "power", "fields": []},
+  {"kind": "sys.restart", "name": "Restart", "icon": "rotate-cw", "fields": []},
+  {"kind": "sys.logout", "name": "Sign out", "icon": "log-out", "fields": []},
+  {"kind": "sys.screenshot", "name": "Screenshot", "icon": "scan", "fields": []},
+  {"kind": "sys.desktop", "name": "Show desktop", "icon": "monitor", "fields": []},
+  {"kind": "sys.taskmgr", "name": "Task manager", "icon": "activity", "fields": []},
+  {"kind": "sys.files", "name": "File manager", "icon": "folder", "fields": []},
+  {"kind": "sys.settings", "name": "System settings", "icon": "settings", "fields": []},
+  {"kind": "sys.calc", "name": "Calculator", "icon": "calculator", "fields": []}
+]},
+{"name":"Live info","icon":"gauge","actions":[
+  {"kind": "info.clock", "name": "Clock", "icon": "clock", "fields": [{"k": "seconds", "label": "Show seconds", "type": "bool"}, {"k": "h12", "label": "12-hour clock", "type": "bool"}]},
+  {"kind": "info.date", "name": "Date", "icon": "calendar", "fields": []},
+  {"kind": "info.cpu", "name": "CPU usage", "icon": "cpu", "fields": []},
+  {"kind": "info.ram", "name": "Memory usage", "icon": "memory-stick", "fields": []},
+  {"kind": "info.volume", "name": "Volume level", "icon": "volume-2", "fields": [], "desc": "Shows the level. Press to mute.", "icon_on": "volume-x"},
+  {"kind": "info.mic", "name": "Mic level", "icon": "mic", "fields": [], "desc": "Shows the level. Press to mute.", "icon_on": "mic-off"},
+  {"kind": "info.timer", "name": "Countdown", "icon": "timer", "fields": [{"k": "minutes", "label": "Minutes", "type": "number", "default": 5, "min": 0, "max": 999}, {"k": "sound", "label": "Sound when done", "type": "sound"}], "desc": "Press to start or pause, hold to reset."},
+  {"kind": "info.stopwatch", "name": "Stopwatch", "icon": "timer", "fields": [], "desc": "Press to start or pause, hold to reset."},
+  {"kind": "info.counter", "name": "Counter", "icon": "hash", "fields": [{"k": "step", "label": "Count by", "type": "number", "default": 1}, {"k": "name", "label": "Name", "type": "text", "help": "Counters with the same name share their number."}], "desc": "Hold to reset."}
+]},
+{"name":"Automation","icon":"workflow","actions":[
+  {"kind": "flow.multi", "name": "Multi action", "icon": "list-ordered", "fields": [{"k": "steps", "label": "Steps", "type": "steps"}], "desc": "Runs several actions one after another."},
+  {"kind": "flow.toggle", "name": "Two-way switch", "icon": "toggle-left", "fields": [{"k": "a", "label": "First press", "type": "action"}, {"k": "b", "label": "Second press", "type": "action"}], "desc": "Alternates between any two actions.", "icon_on": "toggle-right"},
+  {"kind": "flow.random", "name": "Random action", "icon": "dices", "fields": [{"k": "steps", "label": "Pick one of", "type": "steps"}]},
+  {"kind": "flow.delay", "name": "Wait", "icon": "hourglass", "fields": [{"k": "ms", "label": "Milliseconds", "type": "number", "default": 500, "min": 0, "max": 60000}], "step_only": true},
+  {"kind": "http.request", "name": "Web request", "icon": "webhook", "fields": [{"k": "url", "label": "Address", "type": "text"}, {"k": "method", "label": "Method", "type": "select", "default": "GET", "options": [["GET", "GET"], ["POST", "POST"], ["PUT", "PUT"], ["DELETE", "DELETE"]]}, {"k": "body", "label": "Body", "type": "textarea"}, {"k": "header", "label": "Header", "type": "text", "help": "For example: Authorization: Bearer abc"}], "desc": "For Home Assistant, webhooks and other services."}
+]}
+]

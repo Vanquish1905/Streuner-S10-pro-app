@@ -1,0 +1,763 @@
+use super::*;
+use evdev::{uinput::VirtualDevice, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode as Rel};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Mutex,
+    time::Duration,
+};
+
+// ---------------------------------------------------------------- processes
+
+/// A command that runs in the user's normal environment, detached from this app.
+fn command(prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    if std::env::var_os("APPIMAGE").is_some() {
+        // An AppImage changes these for itself; other programs would break with them.
+        for (k, v) in std::env::vars() {
+            if v.contains("/.mount_") {
+                let clean: Vec<&str> = v.split(':').filter(|p| !p.contains("/.mount_")).collect();
+                if clean.is_empty() || !k.contains("PATH") && !k.contains("DIRS") {
+                    c.env_remove(k);
+                } else {
+                    c.env(k, clean.join(":"));
+                }
+            }
+        }
+        for k in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "GDK_BACKEND"] {
+            c.env_remove(k);
+        }
+    }
+    c.env_remove("WEBKIT_DISABLE_DMABUF_RENDERER");
+    c
+}
+
+fn spawn(mut c: Command) -> Res {
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    let name = c.get_program().to_string_lossy().into_owned();
+    let mut child = c.spawn().map_err(|e| format!("could not start {name}: {e}"))?;
+    std::thread::spawn(move || child.wait()); // no zombies
+    Ok(())
+}
+
+fn output(prog: &str, args: &[&str]) -> Res<String> {
+    let o = command(prog)
+        .args(args)
+        .env("LC_ALL", "C.UTF-8")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if !o.status.success() {
+        return Err(format!("{prog}: {}", String::from_utf8_lossy(&o.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+fn on_path(prog: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(prog).is_file()))
+}
+
+fn first_of(progs: &[&str]) -> Res {
+    match progs.iter().find(|p| on_path(p)) {
+        Some(p) => spawn(command(p)),
+        None => Err(format!("none of these is installed: {}", progs.join(", "))),
+    }
+}
+
+pub fn open(target: &str) -> Res {
+    let mut c = command("xdg-open");
+    c.arg(target);
+    spawn(c)
+}
+
+pub fn run(cmd: &str) -> Res {
+    let mut c = command("sh");
+    c.args(["-c", cmd]);
+    if let Some(h) = std::env::var_os("HOME") {
+        c.current_dir(h);
+    }
+    spawn(c)
+}
+
+pub fn close_app(name: &str, force: bool) -> Res {
+    let me = unsafe { libc::getuid() };
+    let want = name.trim().trim_end_matches(".exe").to_lowercase();
+    let mut hit = false;
+    for (pid, exe) in processes() {
+        use std::os::unix::fs::MetadataExt;
+        let mine = fs::metadata(format!("/proc/{pid}")).is_ok_and(|m| m.uid() == me);
+        if mine && exe == want && pid != std::process::id() {
+            hit = true;
+            unsafe { libc::kill(pid as i32, if force { libc::SIGKILL } else { libc::SIGTERM }) };
+        }
+    }
+    if hit { Ok(()) } else { Err(format!("{name} is not running")) }
+}
+
+fn processes() -> Vec<(u32, String)> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let exe = fs::read_link(e.path().join("exe")).ok();
+            let name = exe
+                .as_deref()
+                .and_then(Path::file_name)
+                .map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string())
+                .or_else(|| fs::read_to_string(e.path().join("comm")).ok().map(|s| s.trim().to_string()))?;
+            Some((pid, name.to_lowercase()))
+        })
+        .collect()
+}
+
+pub fn running() -> HashSet<String> {
+    processes().into_iter().map(|p| p.1).collect()
+}
+
+// ---------------------------------------------------------------- keyboard & mouse
+
+fn key(code: &str) -> Option<KeyCode> {
+    use KeyCode as K;
+    if let Some(l) = code.strip_prefix("Key").filter(|l| l.len() == 1) {
+        return format!("KEY_{l}").parse().ok();
+    }
+    if let Some(d) = code.strip_prefix("Digit") {
+        return format!("KEY_{d}").parse().ok();
+    }
+    if let Some(d) = code.strip_prefix("Numpad").filter(|d| d.len() == 1) {
+        return format!("KEY_KP{d}").parse().ok();
+    }
+    if code.starts_with('F') && code[1..].parse::<u8>().is_ok() {
+        return format!("KEY_{code}").parse().ok();
+    }
+    Some(match code {
+        "Escape" => K::KEY_ESC, "Tab" => K::KEY_TAB, "CapsLock" => K::KEY_CAPSLOCK, "Space" => K::KEY_SPACE,
+        "Enter" => K::KEY_ENTER, "Backspace" => K::KEY_BACKSPACE, "Delete" => K::KEY_DELETE,
+        "Insert" => K::KEY_INSERT, "Home" => K::KEY_HOME, "End" => K::KEY_END, "PageUp" => K::KEY_PAGEUP,
+        "PageDown" => K::KEY_PAGEDOWN, "ArrowUp" => K::KEY_UP, "ArrowDown" => K::KEY_DOWN,
+        "ArrowLeft" => K::KEY_LEFT, "ArrowRight" => K::KEY_RIGHT, "ShiftLeft" => K::KEY_LEFTSHIFT,
+        "ShiftRight" => K::KEY_RIGHTSHIFT, "ControlLeft" => K::KEY_LEFTCTRL, "ControlRight" => K::KEY_RIGHTCTRL,
+        "AltLeft" => K::KEY_LEFTALT, "AltRight" => K::KEY_RIGHTALT, "MetaLeft" | "OSLeft" => K::KEY_LEFTMETA,
+        "MetaRight" | "OSRight" => K::KEY_RIGHTMETA, "ContextMenu" => K::KEY_COMPOSE,
+        "PrintScreen" => K::KEY_SYSRQ, "ScrollLock" => K::KEY_SCROLLLOCK, "Pause" => K::KEY_PAUSE,
+        "NumLock" => K::KEY_NUMLOCK, "NumpadAdd" => K::KEY_KPPLUS, "NumpadSubtract" => K::KEY_KPMINUS,
+        "NumpadMultiply" => K::KEY_KPASTERISK, "NumpadDivide" => K::KEY_KPSLASH,
+        "NumpadDecimal" => K::KEY_KPDOT, "NumpadEnter" => K::KEY_KPENTER, "Minus" => K::KEY_MINUS,
+        "Equal" => K::KEY_EQUAL, "BracketLeft" => K::KEY_LEFTBRACE, "BracketRight" => K::KEY_RIGHTBRACE,
+        "Backslash" => K::KEY_BACKSLASH, "IntlBackslash" => K::KEY_102ND, "Semicolon" => K::KEY_SEMICOLON,
+        "Quote" => K::KEY_APOSTROPHE, "Backquote" => K::KEY_GRAVE, "Comma" => K::KEY_COMMA,
+        "Period" => K::KEY_DOT, "Slash" => K::KEY_SLASH, "MediaPlayPause" => K::KEY_PLAYPAUSE,
+        "MediaTrackNext" => K::KEY_NEXTSONG, "MediaTrackPrevious" => K::KEY_PREVIOUSSONG,
+        "MediaStop" => K::KEY_STOPCD, "AudioVolumeUp" => K::KEY_VOLUMEUP, "AudioVolumeDown" => K::KEY_VOLUMEDOWN,
+        "AudioVolumeMute" => K::KEY_MUTE,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+pub fn has_key(code: &str) -> bool {
+    key(code).is_some()
+}
+
+static UINPUT: Mutex<Option<VirtualDevice>> = Mutex::new(None);
+
+fn create_uinput() -> std::io::Result<VirtualDevice> {
+    let keys: AttributeSet<KeyCode> = (1..248).map(KeyCode::new)
+        .chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
+    let rel: AttributeSet<Rel> = [Rel::REL_X, Rel::REL_Y, Rel::REL_WHEEL, Rel::REL_HWHEEL].into_iter().collect();
+    VirtualDevice::builder()?.name("S10 Studio keyboard").with_keys(&keys)?.with_relative_axes(&rel)?.build()
+}
+
+/// Creates the virtual keyboard early, because desktops need a moment to notice it.
+pub fn prepare_input() -> bool {
+    let mut d = UINPUT.lock().unwrap();
+    if d.is_none() {
+        *d = create_uinput().ok();
+    }
+    d.is_some()
+}
+
+fn emit(events: &[InputEvent]) -> Res {
+    if prepare_input() {
+        let mut d = UINPUT.lock().unwrap();
+        return d.as_mut().unwrap().emit(events).map_err(|e| e.to_string());
+    }
+    xtest(events)
+}
+
+/// Works without extra permissions, but only on X11.
+fn xtest(events: &[InputEvent]) -> Res {
+    use x11rb::{connection::Connection, protocol::xtest::ConnectionExt, wrapper::ConnectionExt as _};
+    let help = "Keyboard access is not set up. Open Settings and click \"Set up access\".";
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") {
+        return Err(help.into());
+    }
+    let (c, screen) = x11rb::connect(None).map_err(|_| help.to_string())?;
+    let root = c.setup().roots[screen].root;
+    for e in events {
+        let fake = |t, d| c.xtest_fake_input(t, d, 0, root, 0, 0, 0).map(|_| ()).map_err(|e| e.to_string());
+        if e.event_type() == EventType::KEY {
+            let mouse = [(KeyCode::BTN_LEFT, 1), (KeyCode::BTN_MIDDLE, 2), (KeyCode::BTN_RIGHT, 3)];
+            match mouse.iter().find(|m| m.0.code() == e.code()) {
+                Some((_, b)) => fake(if e.value() == 1 { 4 } else { 5 }, *b)?,
+                None => fake(if e.value() == 1 { 2 } else { 3 }, (e.code() + 8) as u8)?,
+            }
+        } else if e.event_type() == EventType::RELATIVE {
+            let b = match (e.code() == Rel::REL_WHEEL.0, e.value() > 0) {
+                (true, true) => 4, (true, false) => 5, (false, false) => 6, (false, true) => 7,
+            };
+            for _ in 0..e.value().abs() {
+                fake(4, b)?;
+                fake(5, b)?;
+            }
+        }
+    }
+    c.sync().map_err(|e| e.to_string())
+}
+
+pub fn press(shortcut: &str, down: bool) -> Res {
+    let mut keys = Vec::new();
+    for c in codes(shortcut) {
+        keys.push(key(c).ok_or_else(|| format!("unknown key {c}"))?);
+    }
+    if keys.is_empty() {
+        return Err("No shortcut set for this key".into());
+    }
+    if !down {
+        keys.reverse();
+    }
+    // One at a time, so that programs see modifiers before the key.
+    keys.iter().try_for_each(|k| emit(&[InputEvent::new(EventType::KEY.0, k.code(), down as i32)]))
+}
+
+pub fn mouse_click(button: &str) -> Res {
+    let (b, n) = match button {
+        "right" => (KeyCode::BTN_RIGHT, 1),
+        "middle" => (KeyCode::BTN_MIDDLE, 1),
+        "double" => (KeyCode::BTN_LEFT, 2),
+        _ => (KeyCode::BTN_LEFT, 1),
+    };
+    for _ in 0..n {
+        for v in [1, 0] {
+            emit(&[InputEvent::new(EventType::KEY.0, b.code(), v)])?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+pub fn mouse_scroll(x: i32, y: i32) -> Res {
+    if y != 0 {
+        emit(&[InputEvent::new(EventType::RELATIVE.0, Rel::REL_WHEEL.0, y)])?;
+    }
+    if x != 0 {
+        emit(&[InputEvent::new(EventType::RELATIVE.0, Rel::REL_HWHEEL.0, x)])?;
+    }
+    Ok(())
+}
+
+pub fn type_text(s: &str) -> Res {
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    if wayland && on_path("wtype") && output("wtype", &["--", s]).is_ok() {
+        return Ok(());
+    }
+    if !wayland && on_path("xdotool") {
+        return output("xdotool", &["type", "--clearmodifiers", "--delay", "4", "--", s]).map(|_| ());
+    }
+    // Otherwise paste it and put the old clipboard back.
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    let old = cb.get_text().ok();
+    cb.set_text(s).map_err(|e| e.to_string())?;
+    std::thread::sleep(Duration::from_millis(60));
+    let r = tap("ControlLeft+KeyV");
+    std::thread::sleep(Duration::from_millis(400));
+    if let Some(old) = old {
+        let _ = cb.set_text(old);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    r
+}
+
+// ---------------------------------------------------------------- sound (PulseAudio / PipeWire)
+
+fn target(input: bool) -> (&'static str, &'static str) {
+    if input { ("source", "@DEFAULT_SOURCE@") } else { ("sink", "@DEFAULT_SINK@") }
+}
+
+fn percent(s: &str) -> Option<f32> {
+    let end = s.find('%')?;
+    let start = s[..end].rfind(|c: char| !c.is_ascii_digit()).map_or(0, |i| i + 1);
+    Some(s[start..end].parse::<f32>().ok()? / 100.0)
+}
+
+pub fn level(input: bool) -> Res<Level> {
+    let (kind, dev) = target(input);
+    Ok(Level {
+        volume: percent(&output("pactl", &[&format!("get-{kind}-volume"), dev])?).unwrap_or(0.0),
+        muted: output("pactl", &[&format!("get-{kind}-mute"), dev])?.contains("yes"),
+    })
+}
+
+pub fn change_level(input: bool, c: Change) -> Res {
+    let (kind, dev) = target(input);
+    match c {
+        Change::Mute(m) => {
+            let v = m.map_or("toggle", |m| if m { "1" } else { "0" });
+            output("pactl", &[&format!("set-{kind}-mute"), dev, v])?;
+        }
+        _ => {
+            let v = c.volume(level(input)?.volume).unwrap_or(0.0);
+            output("pactl", &[&format!("set-{kind}-volume"), dev, &format!("{}%", (v * 100.0).round())])?;
+        }
+    }
+    Ok(())
+}
+
+pub fn audio_devices(input: bool) -> Res<Vec<AudioDevice>> {
+    let (kind, _) = target(input);
+    let default = output("pactl", &[&format!("get-default-{kind}")])?;
+    let list: Vec<serde_json::Value> =
+        serde_json::from_str(&output("pactl", &["-f", "json", "list", &format!("{kind}s")])?)
+            .map_err(|e| e.to_string())?;
+    Ok(list
+        .iter()
+        .filter_map(|d| {
+            let id = d["name"].as_str()?.to_string();
+            (!id.ends_with(".monitor")).then(|| AudioDevice {
+                name: d["description"].as_str().unwrap_or(&id).into(),
+                default: id == default.trim(),
+                id,
+            })
+        })
+        .collect())
+}
+
+pub fn set_audio_device(input: bool, id: &str) -> Res {
+    let (kind, _) = target(input);
+    output("pactl", &[&format!("set-default-{kind}"), id]).map(|_| ())
+}
+
+fn sink_inputs() -> Res<Vec<serde_json::Value>> {
+    serde_json::from_str(&output("pactl", &["-f", "json", "list", "sink-inputs"])?).map_err(|e| e.to_string())
+}
+
+fn stream_names(s: &serde_json::Value) -> impl Iterator<Item = &str> {
+    ["application.process.binary", "application.name"].into_iter().filter_map(|k| s["properties"][k].as_str())
+}
+
+pub fn audio_apps() -> Res<Vec<String>> {
+    let mut v: Vec<String> =
+        sink_inputs()?.iter().filter_map(|s| stream_names(s).next().map(String::from)).collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+pub fn change_app(name: &str, c: Change) -> Res {
+    let want = name.trim().trim_end_matches(".exe").to_lowercase();
+    let mut hit = false;
+    for s in sink_inputs()? {
+        if !stream_names(&s).any(|n| n.to_lowercase() == want) {
+            continue;
+        }
+        hit = true;
+        let id = s["index"].to_string();
+        if let Change::Mute(m) = c {
+            let on = m.unwrap_or(!s["mute"].as_bool().unwrap_or(false));
+            output("pactl", &["set-sink-input-mute", &id, if on { "1" } else { "0" }])?;
+        } else {
+            let now = s["volume"].as_object().and_then(|o| o.values().next())
+                .and_then(|v| percent(v["value_percent"].as_str()?)).unwrap_or(1.0);
+            let v = c.volume(now).unwrap_or(now);
+            output("pactl", &["set-sink-input-volume", &id, &format!("{}%", (v * 100.0).round())])?;
+        }
+    }
+    if hit { Ok(()) } else { Err(format!("{name} is not playing any sound")) }
+}
+
+/// Calls `f` when a level may have changed. Blocks forever; costs nothing while quiet.
+pub fn watch_audio(f: impl Fn()) {
+    loop {
+        let mut c = command("pactl");
+        c.arg("subscribe").env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // End together with this app.
+        unsafe {
+            c.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            })
+        };
+        if let Ok(mut child) = c.spawn() {
+            f();
+            for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
+                if ["on sink #", "on source #", "on server"].iter().any(|s| line.contains(s)) {
+                    f();
+                }
+            }
+            let _ = child.wait();
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+// ---------------------------------------------------------------- installed programs
+
+fn data_dirs() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let mut v = vec![std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or(home.join(".local/share"))];
+    let dirs = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+    v.extend(dirs.split(':').filter(|s| !s.is_empty() && !s.contains("/.mount_")).map(PathBuf::from));
+    for d in ["/usr/local/share", "/usr/share", "/var/lib/flatpak/exports/share", "/var/lib/snapd/desktop"] {
+        v.push(d.into());
+    }
+    v.push(home.join(".local/share/flatpak/exports/share"));
+    let mut seen = HashSet::new();
+    v.retain(|d| seen.insert(d.clone()));
+    v
+}
+
+fn desktop_files() -> Vec<(String, PathBuf)> {
+    fn walk(dir: &Path, prefix: &str, depth: u8, out: &mut Vec<(String, PathBuf)>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".desktop") {
+                out.push((format!("{prefix}{name}"), e.path()));
+            } else if depth > 0 && e.path().is_dir() {
+                walk(&e.path(), &format!("{prefix}{name}-"), depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for d in data_dirs() {
+        walk(&d.join("applications"), "", 2, &mut out);
+    }
+    // The first hit wins: that's how a user overrides a system entry.
+    let mut seen = HashSet::new();
+    out.retain(|(id, _)| seen.insert(id.clone()));
+    out
+}
+
+fn parse_desktop(text: &str) -> HashMap<&str, &str> {
+    text.lines()
+        .skip_while(|l| l.trim() != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect()
+}
+
+/// Splits an Exec line and drops the placeholders for files and URLs.
+fn parse_exec(exec: &str) -> Vec<String> {
+    let (mut out, mut cur, mut quoted, mut any) = (vec![], String::new(), false, false);
+    let mut it = exec.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '"' => { quoted = !quoted; any = true; }
+            '\\' if quoted => cur.extend(it.next()),
+            '%' => match it.next() {
+                Some('%') => cur.push('%'),
+                _ => {}
+            },
+            ' ' if !quoted => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            c => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out.retain(|a| !matches!(a.as_str(), "@@" | "@@u"));
+    out
+}
+
+fn exe_name(args: &[String]) -> String {
+    let skip = |a: &&String| {
+        let b = a.rsplit('/').next().unwrap_or("");
+        !(a.contains('=') || a.starts_with('-') || matches!(b, "env" | "sh" | "bash" | "flatpak" | "run" | "snap"))
+    };
+    let a = args.iter().find(skip).cloned().unwrap_or_default();
+    a.rsplit('/').next().unwrap_or("").to_lowercase()
+}
+
+pub fn list_apps() -> Vec<App> {
+    let lang = std::env::var("LANG").unwrap_or_default();
+    let lang = lang.split(['.', '@']).next().unwrap_or("");
+    let short = lang.split('_').next().unwrap_or("");
+    let mut out = Vec::new();
+    for (id, path) in desktop_files() {
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        let d = parse_desktop(&text);
+        let yes = |k| d.get(k) == Some(&"true");
+        if d.get("Type") != Some(&"Application") || yes("NoDisplay") || yes("Hidden") {
+            continue;
+        }
+        let Some(exec) = d.get("Exec") else { continue };
+        let name = [format!("Name[{lang}]"), format!("Name[{short}]"), "Name".into()]
+            .iter().find_map(|k| d.get(k.as_str()).copied());
+        let Some(name) = name else { continue };
+        out.push(App { id, name: name.into(), exe: exe_name(&parse_exec(exec)), suggested: false });
+    }
+    rank(out, &running())
+}
+
+fn find_desktop(id: &str) -> Option<String> {
+    desktop_files().into_iter().find(|d| d.0 == id).and_then(|d| fs::read_to_string(d.1).ok())
+}
+
+/// The program's icon file as (bytes, extension).
+pub fn app_icon(id: &str) -> Option<(Vec<u8>, String)> {
+    let text = find_desktop(id)?;
+    let icon = parse_desktop(&text).get("Icon")?.to_string();
+    let path = if icon.starts_with('/') { PathBuf::from(&icon) } else { find_icon(&icon)? };
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    (ext != "xpm").then_some((fs::read(path).ok()?, ext))
+}
+
+fn find_icon(name: &str) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = data_dirs().iter().map(|d| d.join("icons")).collect();
+    dirs.push(PathBuf::from(std::env::var_os("HOME")?).join(".icons"));
+    for d in &dirs {
+        for size in ["256x256", "512x512", "scalable", "192x192", "128x128", "96x96", "64x64", "48x48", "32x32"] {
+            for ext in ["png", "svg"] {
+                let p = d.join("hicolor").join(size).join("apps").join(format!("{name}.{ext}"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for d in data_dirs() {
+        for ext in ["png", "svg"] {
+            let p = d.join("pixmaps").join(format!("{name}.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // Only in the desktop's own theme: look through all of them, prefer the largest file.
+    fn walk(dir: &Path, name: &str, depth: u8, best: &mut Option<(u64, PathBuf)>) {
+        for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                if depth > 0 && !e.file_type().is_ok_and(|t| t.is_symlink()) {
+                    walk(&p, name, depth - 1, best);
+                }
+            } else if p.file_stem().is_some_and(|s| s == name)
+                && p.extension().is_some_and(|x| x == "png" || x == "svg")
+            {
+                let len = fs::metadata(&p).map_or(0, |m| m.len());
+                if best.as_ref().is_none_or(|b| len > b.0) {
+                    *best = Some((len, p));
+                }
+            }
+        }
+    }
+    let mut best = None;
+    for d in dirs {
+        walk(&d, name, 4, &mut best);
+    }
+    best.map(|b| b.1)
+}
+
+pub fn launch_app(id: &str, args: &str) -> Res {
+    let text = find_desktop(id).ok_or("This app is no longer installed")?;
+    let d = parse_desktop(&text);
+    let mut argv = parse_exec(d.get("Exec").ok_or("This app has no start command")?);
+    argv.extend(parse_exec(args));
+    if d.get("Terminal") == Some(&"true") {
+        let term = [("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
+                    ("kitty", ""), ("alacritty", "-e"), ("foot", ""), ("xterm", "-e")]
+            .into_iter().find(|t| on_path(t.0)).ok_or("No terminal program found")?;
+        argv.splice(0..0, [term.0, term.1].iter().filter(|s| !s.is_empty()).map(|s| s.to_string()));
+    }
+    let mut c = command(argv.first().ok_or("This app has no start command")?);
+    c.args(&argv[1..]);
+    if let Some(p) = d.get("Path").filter(|p| Path::new(p).is_dir()) {
+        c.current_dir(p);
+    }
+    spawn(c)
+}
+
+/// Name of the program in front. Wayland does not tell, so this is X11 only.
+pub fn active_app() -> Option<String> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") {
+        return None;
+    }
+    type X = (x11rb::rust_connection::RustConnection, u32, u32);
+    static X: Mutex<Option<X>> = Mutex::new(None);
+    let mut x = X.lock().unwrap();
+    if x.is_none() {
+        let (c, s) = x11rb::connect(None).ok()?;
+        let root = x11rb::connection::Connection::setup(&c).roots[s].root;
+        let atom = c.intern_atom(false, b"_NET_ACTIVE_WINDOW").ok()?.reply().ok()?.atom;
+        *x = Some((c, root, atom));
+    }
+    let (c, root, atom) = x.as_ref()?;
+    let win = c.get_property(false, *root, *atom, AtomEnum::WINDOW, 0, 1).ok()?.reply().ok()?.value32()?.next()?;
+    let class = c.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok()?.reply().ok()?.value;
+    let last = class.split(|b| *b == 0).filter(|s| !s.is_empty()).next_back()?;
+    Some(String::from_utf8_lossy(last).to_lowercase())
+}
+
+// ---------------------------------------------------------------- session & system
+
+pub fn is_locked() -> bool {
+    type P = zbus::blocking::Proxy<'static>;
+    static P: Mutex<Option<P>> = Mutex::new(None);
+    let mut p = P.lock().unwrap();
+    if p.is_none() {
+        *p = zbus::blocking::Connection::system().ok().and_then(|c| {
+            zbus::blocking::proxy::Builder::new(&c)
+                .destination("org.freedesktop.login1").ok()?
+                .path("/org/freedesktop/login1/session/auto").ok()?
+                .interface("org.freedesktop.login1.Session").ok()?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build().ok()
+        });
+    }
+    p.as_ref().and_then(|p| p.get_property::<bool>("LockedHint").ok()).unwrap_or(false)
+}
+
+pub fn system(what: &str) -> Res {
+    let cmd = |s: &str| {
+        let mut p = s.split(' ');
+        let mut c = command(p.next().unwrap());
+        c.args(p);
+        spawn(c)
+    };
+    match what {
+        "lock" => output("loginctl", &["lock-session"]).map(|_| ()).or_else(|_| cmd("xdg-screensaver lock")),
+        "sleep" => cmd("systemctl suspend"),
+        "shutdown" => cmd("systemctl poweroff"),
+        "restart" => cmd("systemctl reboot"),
+        "logout" if on_path("gnome-session-quit") => cmd("gnome-session-quit --logout --no-prompt"),
+        "logout" => {
+            let id = std::env::var("XDG_SESSION_ID").map_err(|_| "Could not find the current session")?;
+            output("loginctl", &["terminate-session", &id]).map(|_| ())
+        }
+        "screenshot" => tap("PrintScreen"),
+        "desktop" => tap("MetaLeft+KeyD"),
+        "taskmgr" => first_of(&["missioncenter", "gnome-system-monitor", "plasma-systemmonitor", "ksysguard",
+                                "xfce4-taskmanager", "mate-system-monitor", "cinnamon-system-monitor"]),
+        "files" => open(&std::env::var("HOME").unwrap_or("/".into())),
+        "settings" => first_of(&["gnome-control-center", "systemsettings", "systemsettings5", "xfce4-settings-manager",
+                                 "cinnamon-settings", "mate-control-center", "cosmic-settings"]),
+        "calc" => first_of(&["gnome-calculator", "kcalc", "mate-calc", "galculator", "qalculate-gtk", "xcalc"]),
+        _ => Err(format!("unknown system action {what}")),
+    }
+}
+
+/// (busy, total) processor time since boot.
+pub fn cpu_times() -> (u64, u64) {
+    let s = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let v: Vec<u64> = s.lines().next().unwrap_or("").split_whitespace().skip(1).take(8)
+        .filter_map(|n| n.parse().ok()).collect();
+    let total = v.iter().sum();
+    let idle = v.get(3).unwrap_or(&0) + v.get(4).unwrap_or(&0);
+    (total - idle, total)
+}
+
+/// Used share of the memory, 0.0 ..= 1.0
+pub fn memory() -> f32 {
+    let s = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let get = |k: &str| s.lines().find(|l| l.starts_with(k))
+        .and_then(|l| l.split_whitespace().nth(1)?.parse::<f32>().ok()).unwrap_or(0.0);
+    let total = get("MemTotal:");
+    if total > 0.0 { 1.0 - get("MemAvailable:") / total } else { 0.0 }
+}
+
+// ---------------------------------------------------------------- one-time device permissions
+
+const RULES: &str = include_str!("../../packaging/60-s10-studio.rules");
+const RULES_PATH: &str = "/etc/udev/rules.d/60-s10-studio.rules";
+
+pub fn needs_setup() -> bool {
+    fs::OpenOptions::new().write(true).open("/dev/uinput").is_err()
+}
+
+/// Asks for the admin password once and installs the udev rule.
+pub fn setup_access() -> Res {
+    let script = format!(
+        "set -e\ncat > {RULES_PATH} <<'EOF'\n{RULES}\nEOF\nmodprobe uinput || true\n\
+         udevadm control --reload\nudevadm trigger --subsystem-match=hidraw --subsystem-match=misc\nudevadm settle -t 5 || true\n"
+    );
+    let st = command("pkexec").args(["sh", "-c", &script]).status().map_err(|e| format!("pkexec: {e}"))?;
+    if st.success() { Ok(()) } else { Err("Setup was cancelled".into()) }
+}
+
+/// Installs a downloaded package with the system's package manager.
+pub fn install_package(path: &Path) -> Res {
+    let p = path.to_string_lossy();
+    let args: Vec<&str> = if p.ends_with(".deb") {
+        vec!["apt-get", "install", "-y", "--allow-downgrades", &p]
+    } else if on_path("dnf") {
+        vec!["dnf", "install", "-y", &p]
+    } else if on_path("zypper") {
+        vec!["zypper", "--non-interactive", "install", "--allow-unsigned-rpm", &p]
+    } else {
+        vec!["rpm", "-U", &p]
+    };
+    let st = command("pkexec").args(args).status().map_err(|e| format!("pkexec: {e}"))?;
+    if st.success() { Ok(()) } else { Err("The update was not installed".into()) }
+}
+
+/// Puts quotes around the program in an autostart entry written as `Exec=/path --background`.
+pub fn quote_exec(entry: &str) -> String {
+    let line = |l: &str| match l.strip_prefix("Exec=").and_then(|x| x.strip_suffix(" --background")) {
+        Some(path) if !path.starts_with('"') => {
+            format!("Exec=\"{}\" --background\n", path.replace('\\', "\\\\").replace('"', "\\\""))
+        }
+        _ => format!("{l}\n"),
+    };
+    entry.lines().map(line).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn autostart_path_with_spaces() {
+        let q = super::quote_exec("Name=a b\nExec=/a b/S10 Studio.AppImage --background\n");
+        assert_eq!(q, "Name=a b\nExec=\"/a b/S10 Studio.AppImage\" --background\n");
+        assert_eq!(super::quote_exec(&q), q);
+    }
+
+    use super::*;
+
+    #[test]
+    fn exec_lines() {
+        assert_eq!(parse_exec(r#"env A=b "/opt/My App/app" --x=%% %U"#), ["env", "A=b", "/opt/My App/app", "--x=%"]);
+        assert_eq!(exe_name(&parse_exec("env A=b /usr/bin/Firefox %u")), "firefox");
+        assert_eq!(exe_name(&parse_exec("/usr/bin/flatpak run --command=x com.spotify.Client @@u %U @@")), "com.spotify.client");
+    }
+
+    #[test]
+    fn desktop_entry() {
+        let d = parse_desktop("#c\n[Desktop Entry]\nName=A=B\nExec=a\n[Desktop Action x]\nName=C\n");
+        assert_eq!((d["Name"], d["Exec"]), ("A=B", "a"));
+    }
+
+    #[test]
+    fn percentages() {
+        assert_eq!(percent("Volume: front-left: 29491 /  45% / -20.81 dB"), Some(0.45));
+        assert_eq!(percent("nothing"), None);
+    }
+
+    #[test]
+    fn system_numbers_are_sane() {
+        let (b, t) = cpu_times();
+        assert!(t > 0 && b <= t);
+        assert!((0.0..=1.0).contains(&memory()));
+    }
+}

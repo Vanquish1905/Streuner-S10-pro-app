@@ -1,0 +1,465 @@
+//! Everything the user configures, stored as one JSON file plus an `assets` folder.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use crate::protocol::{KEYS, STRIP};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Action {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub p: Map<String, Value>,
+}
+
+impl Action {
+    pub fn str(&self, k: &str) -> &str {
+        self.p.get(k).and_then(Value::as_str).unwrap_or("")
+    }
+    pub fn num(&self, k: &str, default: f64) -> f64 {
+        match self.p.get(k) {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+            Some(Value::String(s)) => s.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+    pub fn bool(&self, k: &str) -> bool {
+        self.p.get(k).and_then(Value::as_bool).unwrap_or(false)
+    }
+    pub fn action(&self, k: &str) -> Action {
+        self.p.get(k).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+    pub fn steps(&self) -> Vec<Action> {
+        self.p.get("steps").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+    }
+    /// Visits this action and everything nested in it.
+    pub fn walk(&self, f: &mut impl FnMut(&Action)) {
+        f(self);
+        for s in self.steps() {
+            s.walk(f);
+        }
+        for k in ["a", "b"] {
+            let n = self.action(k);
+            if !n.kind.is_empty() {
+                n.walk(f);
+            }
+        }
+    }
+}
+
+/// One LCD key or touch strip segment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tile {
+    pub title: String,
+    pub title_pos: String,
+    pub title_size: u32,
+    pub title_color: String,
+    pub bg: String,
+    /// `lucide:name`, `brand:name` or `file:name-in-assets`; empty = icon of the action.
+    pub icon: String,
+    /// The app picked the icon (program or website logo), so it may replace it again.
+    pub icon_auto: bool,
+    /// Shown while the action is "on" (muted, live, ...).
+    pub icon_on: String,
+    pub icon_color: String,
+    pub icon_scale: u32,
+    pub press: Action,
+    /// Runs instead of `press` when the key is held for half a second.
+    pub hold: Action,
+}
+
+impl Default for Tile {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            title_pos: "bottom".into(),
+            title_size: 16,
+            title_color: "#ffffff".into(),
+            bg: "#16181d".into(),
+            icon: String::new(),
+            icon_auto: false,
+            icon_on: String::new(),
+            icon_color: String::new(),
+            icon_scale: 100,
+            press: Action::default(),
+            hold: Action::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dial {
+    pub left: Action,
+    pub right: Action,
+    pub press: Action,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Page {
+    pub id: String,
+    pub name: String,
+    /// Set for folders: the page that "back" returns to.
+    pub parent: Option<String>,
+    pub keys: Vec<Option<Tile>>,
+    pub strip: Vec<Option<Tile>>,
+    pub dials: Vec<Dial>,
+    /// Picture behind all keys of this page.
+    pub wallpaper: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub id: String,
+    pub name: String,
+    /// Switch to this profile while one of these programs is in front.
+    pub apps: Vec<String>,
+    pub pages: Vec<Page>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screen {
+    /// `picture`, `clock`, `boot` (the device's own boot picture), `off` or `none`.
+    pub mode: String,
+    pub picture: String,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self { mode: "none".into(), picture: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub brightness: u8,
+    pub led_on: bool,
+    pub led_color: String,
+    pub lock: Screen,
+    /// Ignore the keys while the PC is locked.
+    pub lock_input: bool,
+    pub idle: Screen,
+    pub idle_minutes: u32,
+    pub boot_picture: String,
+    /// Send full-device pictures as one image. Only some firmwares support it.
+    pub seamless: bool,
+    pub swipe_pages: bool,
+    pub swipe_invert: bool,
+    pub auto_profile: bool,
+    pub auto_update: bool,
+    pub obs_enabled: bool,
+    pub obs_host: String,
+    pub obs_port: u16,
+    pub discord_enabled: bool,
+    pub discord_client_id: String,
+    pub theme: String,
+    pub onboarded: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            brightness: 70,
+            led_on: false,
+            led_color: "#5b8cff".into(),
+            lock: Screen::default(),
+            lock_input: true,
+            idle: Screen::default(),
+            idle_minutes: 10,
+            boot_picture: String::new(),
+            seamless: false,
+            swipe_pages: true,
+            swipe_invert: false,
+            auto_profile: true,
+            auto_update: true,
+            obs_enabled: false,
+            obs_host: "127.0.0.1".into(),
+            obs_port: 4455,
+            discord_enabled: false,
+            discord_client_id: String::new(),
+            theme: "dark".into(),
+            onboarded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub settings: Settings,
+    pub profiles: Vec<Profile>,
+    pub active_profile: String,
+}
+
+/// Kept in a separate file that is never sent to the GUI or exported.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Secrets {
+    pub obs_password: String,
+    pub discord_client_secret: String,
+    pub discord_access_token: String,
+    pub discord_refresh_token: String,
+    pub github_token: String,
+}
+
+pub fn act(kind: &str, p: Value) -> Action {
+    Action { kind: kind.into(), p: p.as_object().cloned().unwrap_or_default() }
+}
+
+impl Config {
+    /// Repairs anything a hand-edited or older file may be missing.
+    pub fn normalize(&mut self) {
+        if self.profiles.is_empty() {
+            self.profiles.push(starter_profile());
+        }
+        for prof in &mut self.profiles {
+            if prof.pages.is_empty() {
+                prof.pages.push(Page { id: "home".into(), name: "Home".into(), ..Default::default() });
+            }
+            let ids: Vec<String> = prof.pages.iter().map(|p| p.id.clone()).collect();
+            for page in &mut prof.pages {
+                page.keys.resize(KEYS, None);
+                page.strip.resize(STRIP, None);
+                page.dials.resize(STRIP, Dial::default());
+                if page.parent.as_ref().is_some_and(|p| !ids.contains(p) || *p == page.id) {
+                    page.parent = None;
+                }
+            }
+            if prof.pages.iter().all(|p| p.parent.is_some()) {
+                prof.pages[0].parent = None;
+            }
+        }
+        if !self.profiles.iter().any(|p| p.id == self.active_profile) {
+            self.active_profile = self.profiles[0].id.clone();
+        }
+        self.settings.brightness = self.settings.brightness.min(100);
+        self.settings.idle_minutes = self.settings.idle_minutes.max(1);
+    }
+
+    pub fn uses(&self, prefix: &str) -> bool {
+        let mut found = false;
+        let mut f = |a: &Action| found |= a.kind.starts_with(prefix);
+        for page in self.profiles.iter().flat_map(|p| &p.pages) {
+            for t in page.keys.iter().chain(&page.strip).flatten() {
+                t.press.walk(&mut f);
+                t.hold.walk(&mut f);
+            }
+            for d in &page.dials {
+                for a in [&d.left, &d.right, &d.press] {
+                    a.walk(&mut f);
+                }
+            }
+        }
+        found
+    }
+}
+
+fn starter_profile() -> Profile {
+    use serde_json::json;
+    let t = |kind: &str, title: &str, p: Value| {
+        Some(Tile { title: title.into(), press: act(kind, p), ..Default::default() })
+    };
+    let dial = |l: Action, r: Action, p: Action| Dial { left: l, right: r, press: p };
+    let step = |kind: &str| act(kind, json!({"step": 2}));
+    Profile {
+        id: "main".into(),
+        name: "Main".into(),
+        apps: vec![],
+        pages: vec![Page {
+            id: "home".into(),
+            name: "Home".into(),
+            keys: vec![
+                t("mic.mute", "Mic", json!({"mode": "toggle"})),
+                t("vol.mute", "Sound", json!({"mode": "toggle"})),
+                t("media.prev", "", json!({})),
+                t("media.play", "", json!({})),
+                t("media.next", "", json!({})),
+                t("web.open", "YouTube", json!({"url": "https://www.youtube.com"}))
+                    .map(|t| Tile { icon: "brand:youtube".into(), icon_auto: true, ..t }),
+                t("sys.files", "Files", json!({})),
+                t("sys.screenshot", "Screenshot", json!({})),
+                t("info.clock", "", json!({"seconds": false})),
+                t("sys.lock", "Lock", json!({})),
+            ],
+            strip: vec![
+                t("info.volume", "Volume", json!({})),
+                t("info.mic", "Mic", json!({})),
+                t("info.cpu", "CPU", json!({})),
+                t("info.ram", "Memory", json!({})),
+            ],
+            dials: vec![
+                dial(step("vol.down"), step("vol.up"), act("vol.mute", json!({"mode": "toggle"}))),
+                dial(step("mic.down"), step("mic.up"), act("mic.mute", json!({"mode": "toggle"}))),
+                dial(
+                    act("deck.brightness", json!({"mode": "down", "value": 5})),
+                    act("deck.brightness", json!({"mode": "up", "value": 5})),
+                    act("deck.sleep", json!({})),
+                ),
+                dial(act("page.prev", json!({})), act("page.next", json!({})), act("page.first", json!({}))),
+            ],
+            ..Default::default()
+        }],
+    }
+}
+
+/// Where everything lives on disk.
+#[derive(Clone)]
+pub struct Store {
+    pub dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(dir.join("assets"))?;
+        Ok(Self { dir })
+    }
+
+    pub fn load(&self) -> Config {
+        let path = self.dir.join("config.json");
+        let mut cfg = match fs::read(&path) {
+            Ok(b) => serde_json::from_slice::<Config>(&b).unwrap_or_else(|e| {
+                // Never lose a broken file: keep it next to the new one.
+                eprintln!("config.json is damaged ({e}), starting fresh");
+                let _ = fs::rename(&path, self.dir.join("config.damaged.json"));
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
+        cfg.normalize();
+        cfg
+    }
+
+    pub fn save(&self, cfg: &Config) -> io::Result<()> {
+        write_atomic(&self.dir.join("config.json"), &serde_json::to_vec_pretty(cfg)?, false)
+    }
+
+    pub fn secrets(&self) -> Secrets {
+        fs::read(self.dir.join("secrets.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_secrets(&self, s: &Secrets) -> io::Result<()> {
+        write_atomic(&self.dir.join("secrets.json"), &serde_json::to_vec_pretty(s)?, true)
+    }
+
+    /// Path of an asset. Rejects anything that is not a plain file name.
+    pub fn asset(&self, name: &str) -> Option<PathBuf> {
+        let ok = !name.is_empty()
+            && !name.starts_with('.')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        ok.then(|| self.dir.join("assets").join(name))
+    }
+
+    /// Stores bytes under their hash, so the same picture is only kept once.
+    pub fn add_asset(&self, data: &[u8], ext: &str) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(data);
+        let name = format!("{}.{ext}", hex(&hash[..12]));
+        let path = self.dir.join("assets").join(&name);
+        if !path.exists() {
+            write_atomic(&path, data, false)?;
+        }
+        Ok(name)
+    }
+
+    /// Deletes pictures nothing refers to any more.
+    pub fn sweep_assets(&self, cfg: &Config) {
+        let text = serde_json::to_string(cfg).unwrap_or_default();
+        for e in fs::read_dir(self.dir.join("assets")).into_iter().flatten().flatten() {
+            if !e.file_name().to_str().is_some_and(|n| text.contains(n)) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_atomic(path: &Path, data: &[u8], private: bool) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut f = o.open(&tmp)?;
+    io::Write::write_all(&mut f, data)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(n: &str) -> Store {
+        let d = std::env::temp_dir().join(format!("s10-test-{n}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        Store::new(d).unwrap()
+    }
+
+    #[test]
+    fn roundtrip_and_repair() {
+        let s = store("cfg");
+        let mut c = s.load();
+        assert_eq!(c.profiles[0].pages[0].keys.len(), KEYS);
+        c.profiles[0].pages[0].parent = Some("gone".into());
+        c.active_profile = "gone".into();
+        s.save(&c).unwrap();
+        let c = s.load();
+        assert_eq!(c.active_profile, "main");
+        assert_eq!(c.profiles[0].pages[0].parent, None);
+        fs::write(s.dir.join("config.json"), "{oops").unwrap();
+        assert_eq!(s.load().profiles.len(), 1);
+        assert!(s.dir.join("config.damaged.json").exists());
+        fs::remove_dir_all(s.dir).unwrap();
+    }
+
+    #[test]
+    fn assets() {
+        let s = store("assets");
+        let a = s.add_asset(b"one", "png").unwrap();
+        let b = s.add_asset(b"two", "png").unwrap();
+        assert_eq!(s.add_asset(b"one", "png").unwrap(), a);
+        for bad in ["../x", "a/b", "", ".x", "a\\b"] {
+            assert!(s.asset(bad).is_none(), "{bad}");
+        }
+        let mut c = Config::default();
+        c.settings.lock.picture = format!("file:{a}");
+        s.sweep_assets(&c);
+        assert!(s.asset(&a).unwrap().exists());
+        assert!(!s.asset(&b).unwrap().exists());
+        fs::remove_dir_all(s.dir).unwrap();
+    }
+
+    #[test]
+    fn finds_nested_actions() {
+        let mut c = Config::default();
+        c.normalize();
+        assert!(!c.uses("obs."));
+        c.profiles[0].pages[0].dials[0].press = act(
+            "flow.multi",
+            serde_json::json!({"steps": [{"kind": "flow.toggle", "p": {"a": {"kind": "obs.record"}}}]}),
+        );
+        assert!(c.uses("obs."));
+    }
+}

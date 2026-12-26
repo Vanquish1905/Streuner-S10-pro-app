@@ -1,0 +1,510 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod actions;
+mod config;
+mod device;
+mod discord;
+mod engine;
+mod hub;
+mod obs;
+mod platform;
+mod protocol;
+mod render;
+mod sound;
+mod update;
+mod web;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{atomic::Ordering, mpsc::channel, Arc, Mutex, RwLock},
+    time::Duration,
+};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_autostart::ManagerExt;
+
+use config::{Config, Profile, Store};
+use hub::{Hub, Msg, Shared};
+use platform::Res;
+
+type Hubs<'a> = State<'a, Shared>;
+#[derive(Default)]
+struct Pending(Mutex<Option<update::Update>>);
+
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+// ---------------------------------------------------------------- commands used by the GUI
+
+/// The GUI is ready to receive events; answers with everything it needs.
+#[tauri::command(async)]
+fn start(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Value {
+    hub.gui.store(true, Ordering::Relaxed);
+    hub.send(Msg::GuiOpened);
+    let st = hub.status.lock().unwrap().clone();
+    let s = hub.secrets.lock().unwrap().clone();
+    json!({
+        "config": *hub.cfg.read().unwrap(),
+        "catalog": serde_json::from_str::<Value>(render::CATALOG).unwrap_or_default(),
+        "version": update::VERSION,
+        "linux": cfg!(target_os = "linux"),
+        "needs_setup": platform::needs_setup(),
+        "autostart": app.autolaunch().is_enabled().unwrap_or(false),
+        "device_error": *hub.device_error.lock().unwrap(),
+        "services": {"discord": st.discord, "obs": st.obs},
+        "secrets": {
+            "obs_password": !s.obs_password.is_empty(),
+            "discord_client_secret": !s.discord_client_secret.is_empty(),
+            "github_token": !s.github_token.is_empty(),
+        },
+        "update": *pending.0.lock().unwrap(),
+        "redirect": discord::REDIRECT,
+    })
+}
+
+#[tauri::command(async)]
+fn save_config(hub: Hubs, mut config: Config) -> Res {
+    config.normalize();
+    let mut cur = hub.cfg.write().unwrap();
+    // The active profile belongs to the engine; the GUI's copy may be a moment old.
+    if config.profiles.iter().any(|p| p.id == cur.active_profile) {
+        config.active_profile = cur.active_profile.clone();
+    }
+    let (a, b) = (&cur.settings, &config.settings);
+    let discord = a.discord_enabled != b.discord_enabled || a.discord_client_id != b.discord_client_id;
+    let obs = a.obs_enabled != b.obs_enabled || a.obs_host != b.obs_host || a.obs_port != b.obs_port;
+    if *cur == config {
+        return Ok(());
+    }
+    hub.store.save(&config).map_err(|e| format!("Could not save: {e}"))?;
+    *cur = config;
+    drop(cur);
+    hub.send(Msg::Config);
+    if discord {
+        let _ = hub.discord.send(discord::Cmd::Reconnect { authorize: false });
+    }
+    if obs {
+        let _ = hub.obs.send(obs::Cmd::Reconnect);
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn set_secret(hub: Hubs, name: String, value: String) -> Res {
+    let mut s = hub.secrets.lock().unwrap();
+    let value = value.trim().to_string();
+    match name.as_str() {
+        "obs_password" => s.obs_password = value,
+        "discord_client_secret" => s.discord_client_secret = value,
+        "github_token" => s.github_token = value,
+        _ => return Err("unknown setting".into()),
+    }
+    hub.store.save_secrets(&s).map_err(text)?;
+    drop(s);
+    if name == "obs_password" {
+        let _ = hub.obs.send(obs::Cmd::Reconnect);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn discord_connect(hub: Hubs) -> Res {
+    hub.discord.send(discord::Cmd::Reconnect { authorize: true }).map_err(text)
+}
+
+/// The only web page the GUI itself opens.
+#[tauri::command(async)]
+fn open_link() -> Res {
+    platform::open("https://discord.com/developers/applications")
+}
+
+#[tauri::command]
+fn goto_page(hub: Hubs, profile: String, page: String) {
+    hub.send(Msg::Goto { profile, page });
+}
+
+/// Pressing a control in the GUI does the same as on the deck.
+#[tauri::command]
+fn press(hub: Hubs, input: protocol::Input) {
+    hub.send(Msg::Input { input, from_gui: true });
+}
+
+#[tauri::command(async)]
+fn list_apps() -> Vec<platform::App> {
+    platform::list_apps()
+}
+
+/// Small preview for the app list.
+#[tauri::command(async)]
+fn app_icon(id: String) -> Option<String> {
+    let (data, _) = platform::app_icon(&id)?;
+    let img = render::decode(&data, 48)?;
+    let img = if img.width() > 48 { img.thumbnail(48, 48) } else { img };
+    Some(data_url(&render::png(&img.into_rgba8())))
+}
+
+fn data_url(png: &[u8]) -> String {
+    format!("data:image/png;base64,{}", B64.encode(png))
+}
+
+/// Copies an app's icon into the user's pictures.
+#[tauri::command(async)]
+fn use_app_icon(hub: Hubs, id: String) -> Res<String> {
+    let (data, ext) = platform::app_icon(&id).ok_or("This app has no icon")?;
+    add_picture(&hub, &data, &ext)
+}
+
+#[tauri::command(async)]
+fn use_favicon(hub: Hubs, url: String) -> Res<String> {
+    add_picture(&hub, &web::favicon(&url)?, "png")
+}
+
+fn add_picture(hub: &Hub, data: &[u8], ext: &str) -> Res<String> {
+    let img = render::decode(data, 256).ok_or("This picture can't be read. Use PNG, JPG, WebP, GIF, BMP, ICO or SVG.")?;
+    // Keep vector files; shrink everything else to what an 800x480 panel can show.
+    let name = if ext == "svg" {
+        hub.store.add_asset(data, "svg")
+    } else if img.width() > 1600 || img.height() > 1600 {
+        hub.store.add_asset(&render::png(&img.thumbnail(1600, 1600).into_rgba8()), "png")
+    } else {
+        hub.store.add_asset(&render::png(&img.into_rgba8()), "png")
+    };
+    Ok(format!("file:{}", name.map_err(text)?))
+}
+
+#[tauri::command(async)]
+fn import_picture(hub: Hubs, path: Option<String>, data: Option<String>) -> Res<String> {
+    let bytes = match (path, data) {
+        (Some(p), _) => {
+            if std::fs::metadata(&p).map_err(text)?.len() > 60 << 20 {
+                return Err("This picture is too large".into());
+            }
+            std::fs::read(p).map_err(text)?
+        }
+        (_, Some(d)) => B64.decode(d.split(',').next_back().unwrap_or("")).map_err(text)?,
+        _ => return Err("No picture given".into()),
+    };
+    let ext = if bytes.windows(4).take(1024).any(|w| w == b"<svg") { "svg" } else { "png" };
+    add_picture(&hub, &bytes, ext)
+}
+
+/// A picture or icon for display in the GUI.
+#[tauri::command(async)]
+fn picture(hub: Hubs, name: String, panel: bool) -> Option<String> {
+    if panel {
+        return hub.renderer.panel(&name).map(|p| data_url(&render::png(&p)));
+    }
+    hub.renderer.icon(&name, 96, image::Rgba([255; 4])).map(|p| data_url(&render::png(&p)))
+}
+
+#[tauri::command(async)]
+fn icon_library() -> String {
+    render::icons_json()
+}
+
+#[tauri::command(async)]
+fn audio_devices(input: bool) -> Res<Vec<platform::AudioDevice>> {
+    platform::audio_devices(input)
+}
+
+#[tauri::command(async)]
+fn audio_apps() -> Res<Vec<String>> {
+    platform::audio_apps()
+}
+
+#[tauri::command(async)]
+fn running_apps() -> Vec<String> {
+    let mut v: Vec<String> = platform::running().into_iter().collect();
+    v.sort();
+    v
+}
+
+#[tauri::command(async)]
+fn set_boot_picture(hub: Hubs, name: String) -> Res {
+    let p = hub.renderer.panel(&name).ok_or("This picture can't be read")?;
+    let jpeg = render::encode(&p, protocol::MAX_BOOT_IMAGE);
+    let (tx, rx) = channel();
+    hub.send(Msg::BootPicture(jpeg, tx));
+    rx.recv_timeout(Duration::from_secs(30)).map_err(|_| "The deck did not answer".to_string())??;
+    let mut c = hub.cfg.write().unwrap();
+    c.settings.boot_picture = name;
+    hub.store.save(&c).map_err(text)
+}
+
+#[tauri::command]
+fn test_seamless(hub: Hubs) {
+    hub.send(Msg::TestSeamless);
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Res<bool> {
+    let a = app.autolaunch();
+    if on { a.enable() } else { a.disable() }.map_err(text)?;
+    // The entry is written without quotes, which breaks for paths with spaces (AppImage).
+    #[cfg(target_os = "linux")]
+    if on {
+        if let Some(file) = app.path().home_dir().ok().map(|h| h.join(".config/autostart/S10 Studio.desktop")) {
+            if let Ok(old) = std::fs::read_to_string(&file) {
+                std::fs::write(&file, platform::linux::quote_exec(&old)).map_err(text)?;
+            }
+        }
+    }
+    a.is_enabled().map_err(text)
+}
+
+#[tauri::command(async)]
+fn setup_access() -> Res<bool> {
+    platform::setup_access()?;
+    std::thread::sleep(Duration::from_millis(500));
+    platform::prepare_input();
+    Ok(platform::needs_setup())
+}
+
+#[tauri::command(async)]
+fn export_profile(hub: Hubs, id: String, path: String) -> Res {
+    let c = hub.cfg.read().unwrap();
+    let p = c.profiles.iter().find(|p| p.id == id).ok_or("Profile not found")?;
+    let body = serde_json::to_string(p).map_err(text)?;
+    let mut assets = BTreeMap::new();
+    for part in body.split("file:").skip(1) {
+        let name: String = part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
+        if let Some(data) = hub.store.asset(&name).and_then(|p| std::fs::read(p).ok()) {
+            assets.insert(name, B64.encode(data));
+        }
+    }
+    let out = json!({"s10_studio_profile": 1, "profile": p, "assets": assets});
+    std::fs::write(path, out.to_string()).map_err(text)
+}
+
+/// Returns the new profile and whether it contains things that run programs.
+#[tauri::command(async)]
+fn import_profile(hub: Hubs, path: String) -> Res<Value> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(text)?).map_err(|_| "This is not a profile file")?;
+    if v["s10_studio_profile"] != 1 {
+        return Err("This is not a profile file".into());
+    }
+    let mut body = v["profile"].to_string();
+    for (name, data) in v["assets"].as_object().into_iter().flatten() {
+        let bytes = B64.decode(data.as_str().unwrap_or("")).map_err(text)?;
+        let ext = if name.ends_with(".svg") { "svg" } else { "png" };
+        body = body.replace(&format!("file:{name}"), &add_picture(&hub, &bytes, ext)?);
+    }
+    let mut p: Profile = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
+    p.id = format!("p{}", std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis()));
+    let probe = Config { profiles: vec![p.clone()], ..Default::default() };
+    let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text"].iter().any(|k| probe.uses(k));
+    Ok(json!({"profile": p, "risky": risky}))
+}
+
+#[tauri::command(async)]
+fn check_update(hub: Hubs, pending: State<Pending>) -> Res<Option<update::Update>> {
+    let token = hub.secrets.lock().unwrap().github_token.clone();
+    let u = update::check(&token)?;
+    *pending.0.lock().unwrap() = u.clone();
+    Ok(u)
+}
+
+#[tauri::command(async)]
+fn install_update(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Res {
+    let u = pending.0.lock().unwrap().clone().ok_or("No update found")?;
+    let token = hub.secrets.lock().unwrap().github_token.clone();
+    let mut last = -1;
+    update::install(&u, &hub.store.dir, &token, |p| {
+        let pct = (p * 100.0) as i32;
+        if pct != last {
+            last = pct;
+            hub.event("update_progress", json!(pct));
+        }
+    })?;
+    if cfg!(windows) {
+        quit(&app); // the installer starts the new version
+    } else {
+        goodbye(&hub);
+        app.restart();
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- window, tray, start and end
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    // Created on demand and destroyed on close: without a window there is no browser engine in memory.
+    let r = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        .title("S10 Studio")
+        .inner_size(1180.0, 780.0)
+        .min_inner_size(940.0, 640.0)
+        .center()
+        // Lets the page itself handle dragging, both for keys and for dropped pictures.
+        .disable_drag_drop_handler()
+        .build();
+    if let Err(e) = r {
+        eprintln!("could not open the window: {e}");
+    }
+}
+
+fn goodbye(hub: &Shared) {
+    let (tx, rx) = channel();
+    hub.send(Msg::Quit(tx));
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+}
+
+fn quit(app: &AppHandle) {
+    goodbye(&app.state::<Shared>());
+    app.exit(0);
+}
+
+fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
+    let store = Store::new(dir)?;
+    update::clean(&store.dir);
+    let cfg = store.load();
+    store.sweep_assets(&cfg);
+    let (tx, rx) = channel();
+    let (deck, deck_rx) = channel();
+    let (dc, dc_rx) = channel();
+    let (ob, ob_rx) = channel();
+    let (so, so_rx) = channel();
+    let handle = app.clone();
+    let hub: Shared = Arc::new(Hub {
+        cfg: RwLock::new(cfg),
+        secrets: Mutex::new(store.secrets()),
+        renderer: render::Renderer::new(store.clone()),
+        store,
+        status: Default::default(),
+        device: Default::default(),
+        device_error: Default::default(),
+        gui: false.into(),
+        tx,
+        deck,
+        discord: dc,
+        obs: ob,
+        sound: so,
+        emit: Box::new(move |name, v| {
+            let _ = handle.emit(name, v);
+        }),
+    });
+    let go = |name: &str, f: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new().name(name.into()).spawn(f).map(|_| ())
+    };
+    let engine = engine::Engine::new(hub.clone());
+    go("engine", Box::new(move || engine.run(rx)))?;
+    let h = hub.clone();
+    go("deck", Box::new(move || device::run(h, deck_rx)))?;
+    let h = hub.clone();
+    go("discord", Box::new(move || discord::run(h, dc_rx)))?;
+    let h = hub.clone();
+    go("obs", Box::new(move || obs::run(h, ob_rx)))?;
+    let h = hub.clone();
+    go("sound", Box::new(move || sound::run(so_rx, |e| h.toast(&e))))?;
+    let h = hub.clone();
+    go("audio", Box::new(move || {
+        platform::prepare_input();
+        platform::watch_audio(|| {
+            let (out, mic) = (platform::level(false).unwrap_or_default(), platform::level(true).unwrap_or_default());
+            h.update(|s| {
+                s.out = out;
+                s.mic = mic;
+            });
+        })
+    }))?;
+    Ok(hub)
+}
+
+fn watch_updates(app: AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(20));
+        loop {
+            let hub = app.state::<Shared>();
+            if hub.cfg.read().unwrap().settings.auto_update {
+                let token = hub.secrets.lock().unwrap().github_token.clone();
+                if let Ok(Some(u)) = update::check(&token) {
+                    hub.event("update", json!(u));
+                    *app.state::<Pending>().0.lock().unwrap() = Some(u);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(12 * 3600));
+        }
+    });
+}
+
+fn main() {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/proc/driver/nvidia").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        // Avoids an empty window with NVIDIA's driver.
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+
+    let app = tauri::Builder::default()
+        // Must be first: a second start only shows the window of the running app.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
+        .plugin(tauri_plugin_dialog::init())
+        .manage(Pending::default())
+        .invoke_handler(tauri::generate_handler![
+            start, save_config, set_secret, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
+            use_favicon, import_picture, picture, icon_library, audio_devices, audio_apps, running_apps,
+            set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
+            check_update, install_update
+        ])
+        .setup(|app| {
+            let dir = match std::env::var_os("S10_CONFIG_DIR") {
+                Some(d) => d.into(),
+                None => app.path().app_config_dir()?,
+            };
+            let h = app.handle();
+            app.manage(start_threads(h, dir)?);
+
+            let open = MenuItem::with_id(app, "open", "Open S10 Studio", true, None::<&str>)?;
+            let exit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let tray = TrayIconBuilder::with_id("tray")
+                .icon(app.default_window_icon().ok_or("no icon")?.clone())
+                .tooltip("S10 Studio")
+                .menu(&Menu::with_items(app, &[&open, &exit])?)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, e| match e.id().as_ref() {
+                    "open" => show_window(app),
+                    "quit" => quit(app),
+                    _ => {}
+                })
+                .on_tray_icon_event(|t, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        show_window(t.app_handle());
+                    }
+                })
+                .build(app);
+            if let Err(e) = tray {
+                eprintln!("no tray icon: {e}");
+            }
+            if !std::env::args().any(|a| a == "--background") {
+                show_window(h);
+            }
+            watch_updates(h.clone());
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            if let WindowEvent::Destroyed = e {
+                w.state::<Shared>().gui.store(false, Ordering::Relaxed);
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("could not start S10 Studio");
+
+    app.run(|_, e| {
+        // Closing the window keeps the deck working in the background.
+        if let RunEvent::ExitRequested { code: None, api, .. } = e {
+            api.prevent_exit();
+        }
+    });
+}

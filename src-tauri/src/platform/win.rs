@@ -1,0 +1,572 @@
+use super::*;
+use std::{collections::HashSet, os::windows::process::CommandExt, path::Path, process::Command, time::Duration};
+use windows::{
+    core::{Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{CloseHandle, FILETIME, PROPERTYKEY},
+        Graphics::Gdi::*,
+        Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        System::{
+            Com::{StructuredStorage::PropVariantToStringAlloc, *},
+            Power::SetSuspendState,
+            RemoteDesktop::*,
+            Shutdown::LockWorkStation,
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            Threading::*,
+        },
+        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    },
+};
+
+const NO_WINDOW: u32 = 0x0800_0000;
+
+fn err(e: windows::core::Error) -> String {
+    e.message()
+}
+
+/// COM has to be started once per thread.
+fn com() {
+    thread_local!(static INIT: () = unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); });
+    INIT.with(|_| ());
+}
+
+unsafe fn take(p: PWSTR) -> String {
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as _));
+    s
+}
+
+// ---------------------------------------------------------------- processes
+
+fn shell_open(target: &str, args: &str) -> Res {
+    com();
+    let (t, a) = (HSTRING::from(target), HSTRING::from(args));
+    let r = unsafe { ShellExecuteW(None, PCWSTR::null(), &t, &a, PCWSTR::null(), SW_SHOWNORMAL) };
+    if r.0 as usize > 32 { Ok(()) } else { Err(format!("Windows could not open {target}")) }
+}
+
+pub fn open(target: &str) -> Res {
+    shell_open(target, "")
+}
+
+pub fn run(cmd: &str) -> Res {
+    // raw_arg keeps the user's own quoting intact.
+    Command::new("cmd").arg("/C").raw_arg(cmd).creation_flags(NO_WINDOW).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+pub fn close_app(name: &str, force: bool) -> Res {
+    let exe = format!("{}.exe", name.trim().trim_end_matches(".exe"));
+    let mut c = Command::new("taskkill");
+    c.args(["/IM", &exe]).creation_flags(NO_WINDOW);
+    if force {
+        c.arg("/F");
+    }
+    if c.status().is_ok_and(|s| s.success()) { Ok(()) } else { Err(format!("{name} is not running")) }
+}
+
+fn process_name(pid: u32) -> Option<String> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let r = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(h);
+        r.ok()?;
+        let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+        Some(path.rsplit('\\').next()?.trim_end_matches(".exe").to_string())
+    }
+}
+
+pub fn running() -> HashSet<String> {
+    let mut pids = vec![0u32; 4096];
+    let mut used = 0;
+    let size = (pids.len() * 4) as u32;
+    unsafe {
+        let _ = windows::Win32::System::ProcessStatus::EnumProcesses(pids.as_mut_ptr(), size, &mut used);
+    }
+    pids.truncate(used as usize / 4);
+    pids.into_iter().filter_map(process_name).collect()
+}
+
+pub fn active_app() -> Option<String> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    process_name(pid)
+}
+
+// ---------------------------------------------------------------- keyboard & mouse
+
+/// Scan code and whether it is an "extended" key. Physical, so it fits every keyboard layout.
+fn key(code: &str) -> Option<(u16, bool)> {
+    const LETTERS: [u16; 26] = [
+        0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
+        0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
+    ];
+    if let Some(l) = code.strip_prefix("Key").filter(|l| l.len() == 1) {
+        return LETTERS.get((l.as_bytes()[0]).wrapping_sub(b'A') as usize).map(|s| (*s, false));
+    }
+    if let Some(d) = code.strip_prefix("Digit").and_then(|d| d.parse::<u16>().ok()) {
+        return Some((if d == 0 { 0x0b } else { d + 1 }, false));
+    }
+    if let Some(d) = code.strip_prefix("Numpad").and_then(|d| d.parse::<usize>().ok()) {
+        return [0x52, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48, 0x49].get(d).map(|s| (*s, false));
+    }
+    if let Some(n) = code.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()) {
+        return Some((match n {
+            1..=10 => 0x3a + n,
+            11 | 12 => 0x57 + n - 11,
+            13..=23 => 0x64 + n - 13,
+            24 => 0x76,
+            _ => return None,
+        }, false));
+    }
+    let e = |s| Some((s, true));
+    let n = |s| Some((s, false));
+    match code {
+        "Escape" => n(0x01), "Tab" => n(0x0f), "CapsLock" => n(0x3a), "Space" => n(0x39), "Enter" => n(0x1c),
+        "Backspace" => n(0x0e), "Delete" => e(0x53), "Insert" => e(0x52), "Home" => e(0x47), "End" => e(0x4f),
+        "PageUp" => e(0x49), "PageDown" => e(0x51), "ArrowUp" => e(0x48), "ArrowDown" => e(0x50),
+        "ArrowLeft" => e(0x4b), "ArrowRight" => e(0x4d), "ShiftLeft" => n(0x2a), "ShiftRight" => n(0x36),
+        "ControlLeft" => n(0x1d), "ControlRight" => e(0x1d), "AltLeft" => n(0x38), "AltRight" => e(0x38),
+        "MetaLeft" | "OSLeft" => e(0x5b), "MetaRight" | "OSRight" => e(0x5c), "ContextMenu" => e(0x5d),
+        "PrintScreen" => e(0x37), "ScrollLock" => n(0x46), "Pause" => n(0x45), "NumLock" => e(0x45),
+        "NumpadAdd" => n(0x4e), "NumpadSubtract" => n(0x4a), "NumpadMultiply" => n(0x37), "NumpadDivide" => e(0x35),
+        "NumpadDecimal" => n(0x53), "NumpadEnter" => e(0x1c), "Minus" => n(0x0c), "Equal" => n(0x0d),
+        "BracketLeft" => n(0x1a), "BracketRight" => n(0x1b), "Backslash" => n(0x2b), "IntlBackslash" => n(0x56),
+        "Semicolon" => n(0x27), "Quote" => n(0x28), "Backquote" => n(0x29), "Comma" => n(0x33),
+        "Period" => n(0x34), "Slash" => n(0x35), "MediaPlayPause" => e(0x22), "MediaTrackNext" => e(0x19),
+        "MediaTrackPrevious" => e(0x10), "MediaStop" => e(0x24), "AudioVolumeUp" => e(0x30),
+        "AudioVolumeDown" => e(0x2e), "AudioVolumeMute" => e(0x20),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub fn has_key(code: &str) -> bool {
+    key(code).is_some()
+}
+
+pub fn prepare_input() -> bool {
+    true
+}
+
+fn send(list: &[INPUT]) -> Res {
+    let n = unsafe { SendInput(list, std::mem::size_of::<INPUT>() as i32) };
+    if n as usize == list.len() {
+        Ok(())
+    } else {
+        Err("Windows blocked the input. A program running as administrator is probably in front.".into())
+    }
+}
+
+fn key_input(scan: u16, vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, ..Default::default() } },
+    }
+}
+
+pub fn press(shortcut: &str, down: bool) -> Res {
+    let mut keys = Vec::new();
+    for c in codes(shortcut) {
+        let (scan, ext) = key(c).ok_or_else(|| format!("unknown key {c}"))?;
+        let up = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+        // Media keys and Pause have no reliable scan code, Windows knows them by virtual key.
+        let vk = match c {
+            "MediaPlayPause" => 0xb3, "MediaTrackNext" => 0xb0, "MediaTrackPrevious" => 0xb1, "MediaStop" => 0xb2,
+            "AudioVolumeUp" => 0xaf, "AudioVolumeDown" => 0xae, "AudioVolumeMute" => 0xad, "Pause" => 0x13,
+            "PrintScreen" => 0x2c, _ => 0,
+        };
+        let ext = if ext { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        keys.push(if vk != 0 { key_input(scan, vk, ext | up) } else { key_input(scan, 0, KEYEVENTF_SCANCODE | ext | up) });
+    }
+    if keys.is_empty() {
+        return Err("No shortcut set for this key".into());
+    }
+    if !down {
+        keys.reverse();
+    }
+    send(&keys)
+}
+
+pub fn type_text(s: &str) -> Res {
+    for line in s.replace("\r\n", "\n").split_inclusive('\n') {
+        let mut v = Vec::new();
+        for u in line.trim_end_matches('\n').encode_utf16() {
+            v.push(key_input(u, 0, KEYEVENTF_UNICODE));
+            v.push(key_input(u, 0, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        if !v.is_empty() {
+            send(&v)?;
+        }
+        if line.ends_with('\n') {
+            tap("Enter")?;
+        }
+    }
+    Ok(())
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, mouseData: data as u32, ..Default::default() } },
+    }
+}
+
+pub fn mouse_click(button: &str) -> Res {
+    let (d, u) = match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    };
+    for _ in 0..if button == "double" { 2 } else { 1 } {
+        send(&[mouse(d, 0), mouse(u, 0)])?;
+    }
+    Ok(())
+}
+
+pub fn mouse_scroll(x: i32, y: i32) -> Res {
+    if y != 0 {
+        send(&[mouse(MOUSEEVENTF_WHEEL, y * 120)])?;
+    }
+    if x != 0 {
+        send(&[mouse(MOUSEEVENTF_HWHEEL, x * 120)])?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- sound
+
+fn enumerator() -> Res<IMMDeviceEnumerator> {
+    com();
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.map_err(err)
+}
+
+fn flow(input: bool) -> EDataFlow {
+    if input { eCapture } else { eRender }
+}
+
+fn endpoint(input: bool) -> Res<IAudioEndpointVolume> {
+    unsafe {
+        let d = enumerator()?.GetDefaultAudioEndpoint(flow(input), eConsole)
+            .map_err(|_| if input { "No microphone found" } else { "No speakers found" })?;
+        d.Activate(CLSCTX_ALL, None).map_err(err)
+    }
+}
+
+pub fn level(input: bool) -> Res<Level> {
+    let e = endpoint(input)?;
+    unsafe {
+        Ok(Level {
+            volume: e.GetMasterVolumeLevelScalar().map_err(err)?,
+            muted: e.GetMute().map_err(err)?.as_bool(),
+        })
+    }
+}
+
+pub fn change_level(input: bool, c: Change) -> Res {
+    let e = endpoint(input)?;
+    unsafe {
+        match c {
+            Change::Mute(m) => {
+                let now = e.GetMute().map_err(err)?.as_bool();
+                e.SetMute(m.unwrap_or(!now), std::ptr::null()).map_err(err)
+            }
+            _ => {
+                let v = c.volume(e.GetMasterVolumeLevelScalar().map_err(err)?).unwrap_or(0.0);
+                e.SetMasterVolumeLevelScalar(v, std::ptr::null()).map_err(err)
+            }
+        }
+    }
+}
+
+pub fn audio_devices(input: bool) -> Res<Vec<AudioDevice>> {
+    const NAME: PROPERTYKEY =
+        PROPERTYKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    let en = enumerator()?;
+    unsafe {
+        let default = en.GetDefaultAudioEndpoint(flow(input), eConsole).and_then(|d| d.GetId()).map(|p| take(p)).unwrap_or_default();
+        let list = en.EnumAudioEndpoints(flow(input), DEVICE_STATE_ACTIVE).map_err(err)?;
+        let mut out = Vec::new();
+        for i in 0..list.GetCount().map_err(err)? {
+            let d = list.Item(i).map_err(err)?;
+            let id = take(d.GetId().map_err(err)?);
+            let name = d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&NAME))
+                .and_then(|v| PropVariantToStringAlloc(&v)).map(|p| take(p)).unwrap_or_else(|_| id.clone());
+            out.push(AudioDevice { default: id == default, id, name });
+        }
+        Ok(out)
+    }
+}
+
+/// Not in the SDK, but it is what every "switch speakers" tool uses since Windows 7.
+#[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows_core::IUnknown {
+    unsafe fn get_mix_format(&self) -> HRESULT;
+    unsafe fn get_device_format(&self) -> HRESULT;
+    unsafe fn reset_device_format(&self) -> HRESULT;
+    unsafe fn set_device_format(&self) -> HRESULT;
+    unsafe fn get_processing_period(&self) -> HRESULT;
+    unsafe fn set_processing_period(&self) -> HRESULT;
+    unsafe fn get_share_mode(&self) -> HRESULT;
+    unsafe fn set_share_mode(&self) -> HRESULT;
+    unsafe fn get_property_value(&self) -> HRESULT;
+    unsafe fn set_property_value(&self) -> HRESULT;
+    unsafe fn set_default_endpoint(&self, id: PCWSTR, role: ERole) -> HRESULT;
+    unsafe fn set_endpoint_visibility(&self) -> HRESULT;
+}
+
+pub fn set_audio_device(_input: bool, id: &str) -> Res {
+    com();
+    let id = HSTRING::from(id);
+    unsafe {
+        let p: IPolicyConfig =
+            CoCreateInstance(&GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9), None, CLSCTX_ALL).map_err(err)?;
+        for role in [eConsole, eMultimedia, eCommunications] {
+            p.set_default_endpoint(PCWSTR(id.as_ptr()), role).ok().map_err(err)?;
+        }
+    }
+    Ok(())
+}
+
+fn sessions() -> Res<Vec<(String, ISimpleAudioVolume)>> {
+    unsafe {
+        let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).map_err(err)?;
+        let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None).map_err(err)?;
+        let list = m.GetSessionEnumerator().map_err(err)?;
+        let mut out = Vec::new();
+        for i in 0..list.GetCount().map_err(err)? {
+            let Ok(s) = list.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+            // Returns an error-like success code for shared sessions, the pid is still right.
+            let Ok(pid) = s.GetProcessId() else { continue };
+            if let (Some(n), Ok(v)) = (process_name(pid), s.cast::<ISimpleAudioVolume>()) {
+                out.push((n, v));
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn audio_apps() -> Res<Vec<String>> {
+    let mut v: Vec<String> = sessions()?.into_iter().map(|s| s.0).collect();
+    v.sort();
+    v.dedup();
+    Ok(v)
+}
+
+pub fn change_app(name: &str, c: Change) -> Res {
+    let want = name.trim().trim_end_matches(".exe").to_lowercase();
+    let mut hit = false;
+    for (_, v) in sessions()?.into_iter().filter(|s| s.0 == want) {
+        hit = true;
+        unsafe {
+            match c {
+                Change::Mute(m) => {
+                    let now = v.GetMute().map_err(err)?.as_bool();
+                    v.SetMute(m.unwrap_or(!now), std::ptr::null()).map_err(err)?;
+                }
+                _ => {
+                    let n = c.volume(v.GetMasterVolume().map_err(err)?).unwrap_or(1.0);
+                    v.SetMasterVolume(n, std::ptr::null()).map_err(err)?;
+                }
+            }
+        }
+    }
+    if hit { Ok(()) } else { Err(format!("{name} is not playing any sound")) }
+}
+
+/// Reading the level takes microseconds here, so a slow poll is the simplest reliable way.
+pub fn watch_audio(f: impl Fn()) {
+    let mut last = None;
+    loop {
+        let now = (level(false).ok(), level(true).ok());
+        if last != Some(now) {
+            last = Some(now);
+            f();
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+}
+
+// ---------------------------------------------------------------- installed programs
+
+pub fn list_apps() -> Vec<App> {
+    com();
+    let mut out = Vec::new();
+    let _: windows::core::Result<()> = (|| unsafe {
+        let folder: IShellItem = SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        loop {
+            let mut one = [None];
+            let mut got = 0;
+            if items.Next(&mut one, Some(&mut got)).is_err() || got == 0 {
+                break;
+            }
+            let Some(it) = one[0].take() else { break };
+            let (Ok(name), Ok(id)) = (it.GetDisplayName(SIGDN_NORMALDISPLAY), it.GetDisplayName(SIGDN_PARENTRELATIVEPARSING))
+            else { continue };
+            let (name, id) = (take(name), take(id));
+            let low = format!("{name} {id}").to_lowercase();
+            // The start menu also lists web links, manuals and uninstallers.
+            if ["uninstall", "deinstall", "http:", "https:", ".chm", ".url", ".txt", ".pdf", ".htm"].iter().any(|b| low.contains(b)) {
+                continue;
+            }
+            let file = id.rsplit('\\').next().unwrap_or("").to_lowercase();
+            let exe = match file.strip_suffix(".exe") {
+                Some(e) => e.to_string(),
+                None => name.to_lowercase().replace(' ', ""),
+            };
+            out.push(App { id, name, exe, suggested: false });
+        }
+        Ok(())
+    })();
+    rank(out, &running())
+}
+
+pub fn app_icon(id: &str) -> Option<(Vec<u8>, String)> {
+    com();
+    unsafe {
+        let path = HSTRING::from(format!("shell:AppsFolder\\{id}"));
+        let f: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
+        let bmp = f.GetImage(windows::Win32::Foundation::SIZE { cx: 256, cy: 256 }, SIIGBF_ICONONLY).ok()?;
+        let img = bitmap(bmp);
+        let _ = DeleteObject(bmp.into());
+        Some((crate::render::png(&img?), "png".into()))
+    }
+}
+
+unsafe fn bitmap(bmp: HBITMAP) -> Option<image::RgbaImage> {
+    let mut b = BITMAP::default();
+    GetObjectW(bmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _));
+    let (w, h) = (b.bmWidth, b.bmHeight.abs());
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 {
+        return None;
+    }
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h, // top-down
+        biPlanes: 1,
+        biBitCount: 32,
+        ..Default::default()
+    };
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let dc = GetDC(None);
+    let n = GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+    ReleaseDC(None, dc);
+    if n == 0 {
+        return None;
+    }
+    let opaque = px.chunks(4).all(|p| p[3] == 0);
+    for p in px.chunks_mut(4) {
+        p.swap(0, 2);
+        if opaque {
+            p[3] = 255;
+        } else if p[3] > 0 {
+            // Windows stores premultiplied colors.
+            for i in 0..3 {
+                p[i] = (p[i] as u32 * 255 / p[3] as u32).min(255) as u8;
+            }
+        }
+    }
+    image::RgbaImage::from_raw(w as u32, h as u32, px)
+}
+
+pub fn launch_app(id: &str, args: &str) -> Res {
+    shell_open(&format!("shell:AppsFolder\\{id}"), args)
+}
+
+// ---------------------------------------------------------------- session & system
+
+pub fn is_locked() -> bool {
+    unsafe {
+        let mut p = PWSTR::null();
+        let mut n = 0;
+        if WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut p, &mut n).is_err() {
+            return false;
+        }
+        let info = &*(p.0 as *const WTSINFOEXW);
+        let locked = info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK;
+        WTSFreeMemory(p.0 as _);
+        locked
+    }
+}
+
+pub fn system(what: &str) -> Res {
+    let shutdown = |a: &[&str]| {
+        Command::new("shutdown").args(a).creation_flags(NO_WINDOW).spawn().map(|_| ()).map_err(|e| e.to_string())
+    };
+    match what {
+        "lock" => unsafe { LockWorkStation() }.map_err(err),
+        "sleep" => {
+            unsafe { SetSuspendState(false, false, false) };
+            Ok(())
+        }
+        "shutdown" => shutdown(&["/s", "/t", "0"]),
+        "restart" => shutdown(&["/r", "/t", "0"]),
+        "logout" => shutdown(&["/l"]),
+        "screenshot" => tap("MetaLeft+ShiftLeft+KeyS"),
+        "desktop" => tap("MetaLeft+KeyD"),
+        "taskmgr" => open("taskmgr.exe"),
+        "files" => open("explorer.exe"),
+        "settings" => open("ms-settings:"),
+        "calc" => open("calc.exe"),
+        _ => Err(format!("unknown system action {what}")),
+    }
+}
+
+/// (busy, total) processor time since boot.
+pub fn cpu_times() -> (u64, u64) {
+    let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe {
+        let _ = GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u));
+    }
+    let n = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    let total = n(k) + n(u); // kernel time includes idle time
+    (total - n(i), total)
+}
+
+/// Used share of the memory, 0.0 ..= 1.0
+pub fn memory() -> f32 {
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GlobalMemoryStatusEx(&mut m);
+    }
+    m.dwMemoryLoad as f32 / 100.0
+}
+
+pub fn needs_setup() -> bool {
+    false
+}
+
+pub fn setup_access() -> Res {
+    Ok(())
+}
+
+/// Starts the installer silently. It closes this app, replaces it and starts it again.
+pub fn install_package(path: &Path) -> Res {
+    Command::new(path).args(["/P", "/R", "/UPDATE"]).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_numbers_are_sane() {
+        let (b, t) = cpu_times();
+        assert!(t > 0 && b <= t);
+        assert!((0.0..=1.0).contains(&memory()));
+        assert!(!running().is_empty());
+        is_locked();
+    }
+
+    #[test]
+    fn finds_apps_with_icons() {
+        let apps = list_apps();
+        assert!(!apps.is_empty());
+        let hit = apps.iter().take(20).find_map(|a| app_icon(&a.id)).expect("an icon");
+        assert!(image::load_from_memory(&hit.0).is_ok());
+    }
+}

@@ -1,0 +1,111 @@
+//! State shared by all threads.
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::Sender,
+    Arc, Mutex, RwLock,
+};
+
+use crate::{
+    config::{Action, Config, Secrets, Store},
+    device, discord, obs,
+    platform::Level,
+    protocol::Input,
+    render::Renderer,
+    sound,
+};
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Status {
+    pub out: Level,
+    pub mic: Level,
+    pub cpu: f32,
+    pub ram: f32,
+    pub discord: discord::State,
+    pub obs: obs::State,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub serial: String,
+    pub firmware: String,
+    pub id: String,
+}
+
+/// Which control an action belongs to, e.g. "main/home/k3".
+pub type Origin = String;
+
+#[derive(Debug)]
+pub enum Msg {
+    Input { input: Input, from_gui: bool },
+    Device(Option<DeviceInfo>),
+    /// Settings or keys changed.
+    Config,
+    /// Something shown on a key changed.
+    Refresh,
+    /// Page, brightness and similar actions that only the engine can do.
+    Deck(Action, Origin),
+    Failed(Origin),
+    Goto { profile: String, page: String },
+    GuiOpened,
+    BootPicture(Vec<u8>, Sender<Result<(), String>>),
+    TestSeamless,
+    Quit(Sender<()>),
+}
+
+pub struct Hub {
+    pub cfg: RwLock<Config>,
+    pub secrets: Mutex<Secrets>,
+    pub store: Store,
+    pub renderer: Renderer,
+    pub status: Mutex<Status>,
+    pub device: Mutex<Option<DeviceInfo>>,
+    pub device_error: Mutex<String>,
+    pub gui: AtomicBool,
+    pub tx: Sender<Msg>,
+    pub deck: Sender<device::Out>,
+    pub discord: Sender<discord::Cmd>,
+    pub obs: Sender<obs::Cmd>,
+    pub sound: Sender<sound::Cmd>,
+    #[allow(clippy::type_complexity)]
+    pub emit: Box<dyn Fn(&str, Value) + Send + Sync>,
+}
+
+impl Hub {
+    pub fn send(&self, m: Msg) {
+        let _ = self.tx.send(m);
+    }
+
+    /// Changes the live status and redraws only if something is different.
+    pub fn update(&self, f: impl FnOnce(&mut Status)) {
+        let mut s = self.status.lock().unwrap();
+        let old = s.clone();
+        f(&mut s);
+        if *s == old {
+            return;
+        }
+        let services = s.discord != old.discord || s.obs != old.obs;
+        let (d, o) = (json!(s.discord), json!(s.obs));
+        drop(s);
+        if services {
+            self.event("services", json!({"discord": d, "obs": o}));
+        }
+        self.send(Msg::Refresh);
+    }
+
+    /// Tells the GUI, if it is open.
+    pub fn event(&self, name: &str, v: Value) {
+        if self.gui.load(Ordering::Relaxed) {
+            (self.emit)(name, v);
+        }
+    }
+
+    pub fn toast(&self, text: &str) {
+        self.event("toast", json!(text));
+    }
+}
+
+pub type Shared = Arc<Hub>;

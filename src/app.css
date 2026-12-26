@@ -1,0 +1,69 @@
+:root {
+  --bg: #1b1d22; --side: #212329; --card: #2a2d34; --hover: #333741; --line: #363a44; --ink: #f1f2f5; --dim: #a4a9b6;
+  --blue: #6f9bff; --on-blue: #0d1220; --red: #ff6b7a; --green: #4fd98f; --yellow: #f2c14e; --body: #0d0e11;
+  color-scheme: dark; accent-color: var(--blue);
+}
+:root[data-theme='light'] {
+  --bg: #e9eaee; --side: #f8f8fa; --card: #ffffff; --hover: #eceef3; --line: #d5d8e0; --ink: #1a1c22; --dim: #5b6070;
+  --blue: #2f62e0; --on-blue: #ffffff; --red: #cc2f41; --green: #14804a; --yellow: #8a6100; --body: #24262c; color-scheme: light;
+}
+* { box-sizing: border-box; min-width: 0; }
+html, body, #app { height: 100%; margin: 0; }
+body {
+  background: var(--bg); color: var(--ink); font: 14px/1.45 'Inter Variable', system-ui, sans-serif;
+  user-select: none; -webkit-user-select: none; overflow: hidden;
+}
+h1, h2, h3, p { margin: 0; }
+h2 { font-size: 16px; font-weight: 650; }
+h3 { font-size: 14px; font-weight: 650; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line);
+  background: var(--card); border-radius: 8px; padding: 7px 12px; cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--hover); }
+button:disabled { opacity: 0.45; cursor: default; }
+button.main { background: var(--blue); border-color: var(--blue); color: var(--on-blue); font-weight: 600; }
+button.main:hover:not(:disabled) { filter: brightness(1.08); background: var(--blue); }
+button.ghost { background: none; border-color: transparent; }
+button.ghost:hover:not(:disabled) { background: var(--hover); }
+button.icon { padding: 6px; width: 32px; height: 32px; }
+button.danger { color: var(--red); }
+input:not([type='checkbox'], [type='range'], [type='color']), select, textarea {
+  width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px;
+  user-select: text; -webkit-user-select: text;
+}
+select { appearance: none; padding-right: 28px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--dim) 50%), linear-gradient(-45deg, transparent 50%, var(--dim) 50%);
+  background-size: 5px 5px; background-position: right 15px center, right 10px center; background-repeat: no-repeat; }
+option { background: var(--card); color: var(--ink); }
+textarea { resize: vertical; min-height: 70px; }
+input[type='color'] { width: 38px; height: 32px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+input[type='range'] { width: 100%; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+.dim { color: var(--dim); }
+.small { font-size: 12.5px; }
+.row { display: flex; align-items: center; gap: 8px; }
+.grow { flex: 1; }
+.col { display: flex; flex-direction: column; gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field > span { font-size: 13px; color: var(--dim); }
+.scroll { overflow-y: auto; }
+.link { background: none; border: 0; padding: 0; color: var(--blue); text-decoration: underline; }
+.link:hover:not(:disabled) { background: none; }
+.back { position: fixed; inset: 0; background: rgb(0 0 0 / 0.55); display: grid; place-items: center; z-index: 20; }
+.modal {
+  background: var(--side); border: 1px solid var(--line); border-radius: 14px; width: min(760px, 92vw); height: min(620px, 88vh);
+  display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 20px 60px rgb(0 0 0 / 0.4);
+}
+.modal > header { display: flex; align-items: center; gap: 10px; padding: 14px 16px; border-bottom: 1px solid var(--line); }
+::-webkit-scrollbar { width: 10px; }
+::-webkit-scrollbar-thumb { background: var(--line); border-radius: 9px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-track { background: none; }
+
+/* The same switch on every system, instead of each browser engine's own box. */
+input[type='checkbox'] {
+  appearance: none; -webkit-appearance: none; width: 36px !important; height: 20px !important; flex: none; padding: 0; margin: 0; cursor: pointer;
+  border: 0; border-radius: 10px; background: radial-gradient(circle at 10px 50%, #fff 7px, transparent 7.6px) var(--dim); transition: background-color 0.12s;
+}
+input[type='checkbox']:checked { background: radial-gradient(circle at 26px 50%, #fff 7px, transparent 7.6px) var(--blue); }
