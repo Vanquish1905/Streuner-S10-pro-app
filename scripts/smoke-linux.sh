@@ -10,7 +10,10 @@ start() { # name, program
     kill -0 $app
     import -window root screenshot.png
     kill $app' _ "$1"
-  echo "$1 works"
+  # The starter page has a red YouTube key: it is only visible if the window and the deck preview really work.
+  red=$(convert screenshot.png -fuzz 8% -fill black +opaque '#ff0000' -format '%[fx:int(mean.r*w*h)]' info:)
+  echo "$1: red pixels $red"
+  test "$red" -gt 400
 }
 chmod +x src-tauri/target/release/bundle/appimage/*.AppImage
 export APPIMAGE_EXTRACT_AND_RUN=1

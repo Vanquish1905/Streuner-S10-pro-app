@@ -23,6 +23,16 @@ $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
 [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
 $bmp.Save("$PWD\screenshot.png")
+# The starter page has a red YouTube key: it is only visible if the window and the deck preview really work.
+$red = 0
+for ($y = 0; $y -lt $bmp.Height; $y += 2) {
+    for ($x = 0; $x -lt $bmp.Width; $x += 2) {
+        $c = $bmp.GetPixel($x, $y)
+        if ($c.R -gt 230 -and $c.G -lt 40 -and $c.B -lt 40) { $red++ }
+    }
+}
+Write-Host "Red pixels: $red of screen $($b.Width)x$($b.Height)"
+if ($red -lt 100) { throw 'The window did not show the deck' }
 
 # The same way the app's own updater runs the installer while the app is open.
 Run $setup @('/P', '/R', '/UPDATE')
