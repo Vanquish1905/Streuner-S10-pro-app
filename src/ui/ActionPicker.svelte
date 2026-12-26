@@ -5,7 +5,7 @@
     { onpick: (kind: string) => void; onclose: () => void; steps?: boolean; nested?: boolean; none?: boolean } = $props();
   let q = $state('');
   // Folder keys and live displays only make sense directly on a key.
-  const ok = (k: any) => (steps || !k.step_only) && !(nested && /^(info\.|folder\.|flow\.(multi|toggle|random))/.test(k.kind));
+  const ok = (k: any) => (steps || !k.step_only) && !(nested && /^(info\.|folder\.|flow\.(multi|toggle|random|cycle))/.test(k.kind));
   const cats = $derived(S.catalog
     .map((c) => ({ ...c, actions: c.actions.filter((a) => ok(a) && (c.name + ' ' + a.name).toLowerCase().includes(q.toLowerCase().trim())) }))
     .filter((c) => c.actions.length));

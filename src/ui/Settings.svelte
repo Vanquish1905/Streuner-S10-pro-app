@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte';
   import PictureField from './PictureField.svelte';
   const s = $derived(S.cfg.settings);
-  const TABS = [['general', 'General', 'settings'], ['device', 'Deck & light', 'sun'], ['screens', 'Pictures', 'image'], ['discord', 'Discord', 'brand:discord'], ['obs', 'OBS Studio', 'brand:obsstudio'], ['update', 'Updates', 'download'], ['test', 'Test the deck', 'activity']];
+  const TABS = [['general', 'General', 'settings'], ['device', 'Deck & light', 'sun'], ['screens', 'Pictures', 'image'], ['discord', 'Discord', 'brand:discord'], ['obs', 'OBS Studio', 'brand:obsstudio'], ['ha', 'Home Assistant', 'brand:homeassistant'], ['update', 'Updates', 'download'], ['test', 'Test the deck', 'activity']];
   const MODES = [['none', 'Keep showing my keys'], ['picture', 'A picture'], ['clock', 'A clock'], ['off', 'Turn the display off']];
   let secret = $state<Record<string, string>>({});
   let busy = $state('');
@@ -33,6 +33,15 @@
     } catch (e) { toast(String(e)); }
     busy = '';
     armed = false;
+  }
+  let found = $state<number | null>(null);
+  async function tryHa() {
+    busy = 'ha';
+    if (secret.ha_token) await save('ha_token');
+    // Wait until the address is stored.
+    await new Promise((r) => setTimeout(r, 400));
+    found = (await call<unknown[]>('ha_entities'))?.length ?? null;
+    busy = '';
   }
   let bootPic = $state(S.cfg.settings.boot_picture);
   async function check() {
@@ -80,6 +89,7 @@
           <label class="field"><span>Brightness: {s.brightness}%</span><input type="range" min="1" max="100" bind:value={s.brightness} /></label>
           {@render toggle('led_on', 'Knob lights', 'Only on decks that have them.')}
           {#if s.led_on}<label class="line"><span class="grow">Light color</span><input type="color" bind:value={s.led_color} /></label>{/if}
+          {@render toggle('knob_display', 'Show what a knob does while I turn it', 'On the touch strip, right above the knob.')}
           {@render toggle('swipe_pages', 'Swipe on the touch strip to change pages')}
           {#if s.swipe_pages}{@render toggle('swipe_invert', 'Reverse the swipe direction')}{/if}
           {@render toggle('lock_input', 'Ignore the deck while my PC is locked', 'Recommended, so nobody can use your keys.')}
@@ -124,6 +134,16 @@
           {@render toggle('obs_enabled', 'Connect to OBS')}
           {@render hidden('obs_password', 'Password')}
           <div class="row"><label class="field grow"><span>Address</span><input bind:value={s.obs_host} /></label><label class="field"><span>Port</span><input class="num" type="number" bind:value={s.obs_port} /></label></div>
+        {:else if S.settings === 'ha'}
+          <p>Switch lights, start scenes, change the heating and show sensors on your deck.</p>
+          <ol><li>Open Home Assistant, click your name at the bottom left and choose <b>Security</b>.</li>
+            <li>Under <b>Long-lived access tokens</b>, click <b>Create token</b>, give it any name and copy it.</li>
+            <li>Paste it below. The address is the one you see in your browser.</li></ol>
+          <label class="field"><span>Address</span><input placeholder="homeassistant.local:8123" bind:value={s.ha_url} /></label>
+          {@render hidden('ha_token', 'Token')}
+          <div class="row"><button class="main" onclick={tryHa} disabled={!s.ha_url || (!secret.ha_token && !S.secrets.ha_token) || busy === 'ha'}>{busy === 'ha' ? 'Connecting…' : 'Connect'}</button>
+            {#if found !== null}<span class="ok"><Icon name="circle-check" size={17} /> Connected, {found} devices and values found</span>{/if}</div>
+          <p class="dim small">The token stays on this PC and is only sent to this address. Use https if you reach Home Assistant over the internet.</p>
         {:else if S.settings === 'update'}
           <p>You have version <b>{S.version}</b>.</p>
           {#if S.update}
@@ -132,6 +152,7 @@
           {:else}<div class="row"><button onclick={check} disabled={!!busy}>{busy === 'update' ? 'Checking…' : 'Check for updates'}</button>{#if checked}<span class="ok">You're up to date</span>{/if}</div>{/if}
           {@render toggle('auto_update', 'Check for updates automatically')}
           <p class="dim small">Updates replace the installed version completely. Your keys and settings stay.</p>
+          <p class="dim small">S10 Studio is made by Vanquish1905 together with Claude.</p>
           <details><summary>Private repository</summary><div class="col top"><p class="dim small">Only needed while the GitHub project is private: a fine-grained token with read access to its contents.</p>{@render hidden('github_token', 'GitHub token')}</div></details>
         {:else if S.settings === 'test'}
           <p>{#if S.device}<b>{S.device.name}</b> <span class="dim">{S.device.id} {S.device.firmware}</span>{:else}No deck connected.{/if}</p>
@@ -145,8 +166,8 @@
 
 <style>
   .split { display: flex; flex: 1; min-height: 0; }
-  nav { width: 176px; flex: none; padding: 10px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
-  nav button { justify-content: flex-start; }
+  nav { width: 194px; flex: none; padding: 10px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
+  nav button { justify-content: flex-start; white-space: nowrap; }
   nav .on { background: var(--hover); font-weight: 600; }
   .body { flex: 1; padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
   .body > * { flex: none; }

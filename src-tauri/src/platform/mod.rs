@@ -59,9 +59,81 @@ pub fn codes(shortcut: &str) -> Vec<&str> {
 }
 
 pub fn tap(shortcut: &str) -> Res {
+    tap_for(shortcut, 25)
+}
+
+/// Games read the keyboard once per picture, so they need keys to stay down a little longer.
+pub fn tap_for(shortcut: &str, ms: u64) -> Res {
     press(shortcut, true)?;
-    std::thread::sleep(std::time::Duration::from_millis(25));
+    std::thread::sleep(std::time::Duration::from_millis(ms));
     press(shortcut, false)
+}
+
+/// Like `codes`, but turns characters ("Char5b" is "[") into the keys that type them on this keyboard.
+/// Programs such as GIMP and Photoshop look for the character, which sits elsewhere on every layout.
+fn resolve(shortcut: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for c in codes(shortcut) {
+        match character(c) {
+            Some(ch) => v.extend(char_keys(ch).or_else(|| us_keys(ch)).unwrap_or_else(|| vec![c.into()])),
+            None => v.push(c.into()),
+        }
+    }
+    v
+}
+
+pub fn mouse_click(button: &str) -> Res {
+    let (b, n) = if button == "double" { ("left", 2) } else { (button, 1) };
+    for _ in 0..n {
+        mouse_button(b, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        mouse_button(b, false)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+fn character(code: &str) -> Option<char> {
+    code.strip_prefix("Char").and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32)
+}
+
+/// Where a character is on a US keyboard, in case the system doesn't tell.
+fn us_keys(c: char) -> Option<Vec<String>> {
+    let (code, shift) = match c {
+        '[' => ("BracketLeft", false), ']' => ("BracketRight", false), '{' => ("BracketLeft", true),
+        '}' => ("BracketRight", true), '<' => ("Comma", true), '>' => ("Period", true), '\\' => ("Backslash", false),
+        '/' => ("Slash", false), ',' => ("Comma", false), '.' => ("Period", false), '-' => ("Minus", false),
+        '+' => ("Equal", true), '=' => ("Equal", false), ';' => ("Semicolon", false), '`' => ("Backquote", false),
+        _ => return None,
+    };
+    Some(shift.then_some("ShiftLeft").into_iter().chain([code]).map(String::from).collect())
+}
+
+/// Text of a tile in at most `rows` lines of about `cols` letters.
+pub fn lines(s: &str, cols: usize, rows: usize) -> String {
+    let mut out: Vec<String> = vec![String::new()];
+    for w in s.split_whitespace() {
+        let last = out.last_mut().unwrap();
+        if last.is_empty() {
+            *last = w.into();
+        } else if last.chars().count() + w.chars().count() < cols {
+            last.push(' ');
+            last.push_str(w);
+        } else {
+            out.push(w.into());
+        }
+    }
+    let cut = out.len() > rows;
+    out.truncate(rows);
+    for l in &mut out {
+        if l.chars().count() > cols + 2 {
+            *l = l.chars().take(cols + 1).chain(['…']).collect();
+        }
+    }
+    if cut {
+        out.last_mut().unwrap().push('…');
+    }
+    out.join("\n")
 }
 
 const KNOWN: &[&str] = &[
@@ -86,6 +158,22 @@ pub fn rank(mut apps: Vec<App>, running: &std::collections::HashSet<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_become_keys() {
+        assert_eq!(character("Char5b"), Some('['));
+        assert_eq!(character("KeyA"), None);
+        assert_eq!(us_keys('{').unwrap(), ["ShiftLeft", "BracketLeft"]);
+        let keys = resolve("ControlLeft+Char5d|Ctrl+]");
+        assert_eq!(keys[0], "ControlLeft");
+        assert!(keys[1..].iter().all(|k| has_key(k)), "{keys:?}");
+    }
+
+    #[test]
+    fn long_texts_are_cut() {
+        assert_eq!(lines("Never Gonna Give You Up", 10, 2), "Never\nGonna Give…");
+        assert_eq!(lines("short", 10, 2), "short");
+    }
 
     #[test]
     fn shortcut_codes() {

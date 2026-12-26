@@ -18,6 +18,9 @@ pub struct Action {
 }
 
 impl Action {
+    pub fn is_none(&self) -> bool {
+        self.kind.is_empty()
+    }
     pub fn str(&self, k: &str) -> &str {
         self.p.get(k).and_then(Value::as_str).unwrap_or("")
     }
@@ -99,6 +102,39 @@ pub struct Dial {
     pub left: Action,
     pub right: Action,
     pub press: Action,
+    /// Runs when the knob is held down without turning it.
+    #[serde(skip_serializing_if = "Action::is_none")]
+    pub hold: Action,
+    /// Turning while the knob is held down.
+    #[serde(skip_serializing_if = "Action::is_none")]
+    pub push_left: Action,
+    #[serde(skip_serializing_if = "Action::is_none")]
+    pub push_right: Action,
+    /// Shown on the touch strip while turning. Empty = name of the action.
+    pub name: String,
+    /// How many times a turn counts.
+    pub speed: u32,
+    /// Quick turns count more.
+    pub accel: bool,
+    /// Further functions for turning, chosen with "Switch knob function".
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Turn>,
+}
+
+/// Another function of a knob.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Turn {
+    pub name: String,
+    pub left: Action,
+    pub right: Action,
+}
+
+impl Dial {
+    pub fn actions(&self) -> impl Iterator<Item = &Action> {
+        [&self.left, &self.right, &self.press, &self.hold, &self.push_left, &self.push_right]
+            .into_iter().chain(self.more.iter().flat_map(|t| [&t.left, &t.right]))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -162,6 +198,9 @@ pub struct Settings {
     pub obs_port: u16,
     pub discord_enabled: bool,
     pub discord_client_id: String,
+    /// Show on the touch strip what a knob does while it is turned.
+    pub knob_display: bool,
+    pub ha_url: String,
     pub theme: String,
     pub onboarded: bool,
 }
@@ -187,6 +226,8 @@ impl Default for Settings {
             obs_port: 4455,
             discord_enabled: false,
             discord_client_id: String::new(),
+            knob_display: true,
+            ha_url: String::new(),
             theme: "dark".into(),
             onboarded: false,
         }
@@ -210,6 +251,7 @@ pub struct Secrets {
     pub discord_access_token: String,
     pub discord_refresh_token: String,
     pub github_token: String,
+    pub ha_token: String,
 }
 
 pub fn act(kind: &str, p: Value) -> Action {
@@ -255,7 +297,7 @@ impl Config {
                 t.hold.walk(&mut f);
             }
             for d in &page.dials {
-                for a in [&d.left, &d.right, &d.press] {
+                for a in d.actions() {
                     a.walk(&mut f);
                 }
             }
@@ -269,7 +311,7 @@ fn starter_profile() -> Profile {
     let t = |kind: &str, title: &str, p: Value| {
         Some(Tile { title: title.into(), press: act(kind, p), ..Default::default() })
     };
-    let dial = |l: Action, r: Action, p: Action| Dial { left: l, right: r, press: p };
+    let dial = |l: Action, r: Action, p: Action| Dial { left: l, right: r, press: p, ..Default::default() };
     let step = |kind: &str| act(kind, json!({"step": 2}));
     Profile {
         id: "main".into(),

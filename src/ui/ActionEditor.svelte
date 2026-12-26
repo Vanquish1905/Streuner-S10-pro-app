@@ -4,7 +4,10 @@
   import ActionPicker from './ActionPicker.svelte';
   import AppPicker from './AppPicker.svelte';
   import Hotkey from './Hotkey.svelte';
+  import Entity from './Entity.svelte';
   import Icon from './Icon.svelte';
+  import Macro from './Macro.svelte';
+  import Point from './Point.svelte';
   import Self from './ActionEditor.svelte';
 
   /** `tile` is set for the main action of a key: apps and websites then also set its icon. */
@@ -20,6 +23,16 @@
 
   const set = (k: string, v: any) => onset({ ...action, p: { ...p, [k]: v } });
   const val = (f: FieldDef) => p[f.k] ?? f.default ?? '';
+
+  const visible = (f: FieldDef) => {
+    const [k, v] = f.show?.split('=') ?? [];
+    return !k || String(val(kind!.fields.find((x) => x.k === k)!)) === v;
+  };
+  /** Values that are sent somewhere wait until the user is done typing. */
+  const typing = (f: FieldDef) => ({
+    oninput: (e: any) => f.lazy || set(f.k, e.currentTarget.value),
+    onchange: (e: any) => f.lazy && set(f.k, e.currentTarget.value),
+  });
 
   $effect(() => {
     const t = kind?.fields.map((f) => f.type) ?? [];
@@ -71,16 +84,24 @@
 {:else if action.kind.startsWith('obs.') && !S.services.obs.connected}
   <p class="note">OBS isn't connected yet. <button class="link" onclick={() => (S.settings = 'obs')}>Connect it</button></p>
 {/if}
-{#each kind?.fields ?? [] as f (f.k)}
+{#if action.kind.startsWith('ha.') && (!S.cfg.settings.ha_url || !S.secrets.ha_token)}
+  <p class="note">Home Assistant isn't set up yet. <button class="link" onclick={() => (S.settings = 'ha')}>Set it up</button></p>
+{/if}
+{#each (kind?.fields ?? []).filter(visible) as f (f.k)}
   {#if f.type === 'bool'}
     <label class="row"><input type="checkbox" checked={!!val(f)} onchange={(e) => set(f.k, e.currentTarget.checked)} /> {f.label}</label>
   {:else}
     <div class="field">
       <span>{f.label}</span>
       {#if f.type === 'hotkey'}<Hotkey value={val(f)} onchange={(v) => set(f.k, v)} />
-      {:else if f.type === 'textarea'}<textarea value={val(f)} oninput={(e) => set(f.k, e.currentTarget.value)}></textarea>
+      {:else if f.type === 'textarea'}<textarea value={val(f)} {...typing(f)}></textarea>
+      {:else if f.type === 'macro'}<Macro value={val(f) || []} onset={(v) => set(f.k, v)} />
+      {:else if f.type === 'point'}<Point x={p[f.k] ?? 0} y={p[f.k.replace('x', 'y')] ?? 0} onset={(x, y) => onset({ ...action, p: { ...p, [f.k]: x, [f.k.replace('x', 'y')]: y } })} />
+      {:else if f.type === 'color'}<input type="color" value={val(f)} oninput={(e) => set(f.k, e.currentTarget.value)} />
+      {:else if f.type === 'datetime'}<input type="datetime-local" value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)} />
+      {:else if f.type === 'ha_entity'}<Entity value={val(f)} domains={f.domains ?? ''} onpick={(id, name) => { set(f.k, id); if (tile && !tile.title) tile.title = name; }} />
       {:else if f.type === 'number'}
-        <input type="number" min={f.min} max={f.max} value={val(f)} oninput={(e) => e.currentTarget.value !== '' && set(f.k, +e.currentTarget.value)} />
+        <input type="number" step="any" min={f.min} max={f.max} value={val(f)} oninput={(e) => e.currentTarget.value !== '' && set(f.k, +e.currentTarget.value)} />
       {:else if f.type === 'select'}
         <select value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)}>{#each f.options ?? [] as [v, l]}<option value={v}>{l}</option>{/each}</select>
       {:else if f.type === 'url'}
@@ -130,7 +151,7 @@
         {@const a = val(f) as Action}
         <button class="pick" onclick={() => (picking = f.k)}><Icon name={kindOf(a)?.icon ?? 'plus'} size={16} /><span class="grow">{kindOf(a)?.name ?? 'Choose an action'}</span></button>
         {#if a?.kind}<div class="step"><Self action={a} depth={depth + 1} onset={(x) => set(f.k, x)} /></div>{/if}
-      {:else}<input value={val(f)} oninput={(e) => set(f.k, e.currentTarget.value)} />{/if}
+      {:else}<input value={val(f)} {...typing(f)} />{/if}
       {#if f.help}<small class="dim">{f.help}</small>{/if}
     </div>
   {/if}

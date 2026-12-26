@@ -1,6 +1,7 @@
 [package]
 name = "s10-studio"
-version = "0.1.0"
+version = "0.2.0"
+authors = ["Vanquish1905 <187985902+Vanquish1905@users.noreply.github.com>"]
 description = "Fast, friendly control software for the Streonor S10 Pro"
 license = "GPL-3.0-only"
 edition = "2021"
@@ -41,12 +42,18 @@ zbus = { version = "5", default-features = false, features = ["blocking-api", "a
 hidapi = { version = "2", default-features = false, features = ["windows-native"] }
 windows-core = "0.61"
 windows = { version = "0.61", features = [
+  "Foundation",
+  "Media_Control",
   "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
+  "Win32_NetworkManagement_IpHelper",
+  "Win32_NetworkManagement_Ndis",
+  "Win32_Networking_WinSock",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_Storage_EnhancedStorage",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",

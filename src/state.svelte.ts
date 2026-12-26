@@ -6,14 +6,19 @@ export type Tile = {
   title: string; title_pos: string; title_size: number; title_color: string; bg: string; icon: string;
   icon_auto: boolean; icon_on: string; icon_color: string; icon_scale: number; press: Action; hold: Action;
 };
-export type Dial = { left: Action; right: Action; press: Action };
+export type Turn = { name: string; left: Action; right: Action };
+export type Dial = Turn & { press: Action; hold?: Action; push_left?: Action; push_right?: Action; speed: number; accel: boolean; more?: Turn[] };
+export type KnobPreset = Turn & { group: string; icon: string; press: Action; accel?: boolean };
+export type ProfilePreset = { name: string; icon: string; desc: string; apps: string[]; keys: Partial<Tile>[]; strip: Partial<Tile>[]; dials: string[] };
 export type Page = {
   id: string; name: string; parent: string | null; keys: (Tile | null)[]; strip: (Tile | null)[]; dials: Dial[]; wallpaper: string;
 };
 export type Profile = { id: string; name: string; apps: string[]; pages: Page[] };
 export type Config = { settings: Record<string, any>; profiles: Profile[]; active_profile: string };
 export type FieldDef = {
-  k: string; label: string; type: string; default?: any; options?: [string, string][]; help?: string; min?: number; max?: number;
+  k: string; label: string; type: string; default?: any; options?: [string, string, string?][]; help?: string; min?: number; max?: number;
+  /** Only shown while another field has this value, e.g. `mode=tap`. */
+  show?: string; lazy?: boolean; domains?: string;
 };
 export type Kind = {
   kind: string; name: string; icon: string; icon_on?: string; desc?: string; fields: FieldDef[]; dial?: boolean; step_only?: boolean;
@@ -28,6 +33,7 @@ export const S = $state({
   ready: false,
   cfg: null as unknown as Config,
   catalog: [] as Category[],
+  presets: { knobs: [] as KnobPreset[], profiles: [] as ProfilePreset[] },
   profile: '',
   page: '',
   tiles: Array(14).fill('') as string[],
@@ -46,6 +52,8 @@ export const S = $state({
   toasts: [] as { id: number; text: string; good: boolean }[],
   clip: null as { type: 'tile' | 'dial'; data: any } | null,
   settings: '' as string,
+  /** The window with ready-made profiles is open. */
+  templates: false,
   pressed: '' as string,
   inputs: [] as string[],
   drag: null as null | { kind?: string; from?: Sel },
@@ -66,13 +74,26 @@ export function newAction(kind: string): Action {
   for (const f of kinds().find((k) => k.kind === kind)?.fields ?? []) if (f.default !== undefined) p[f.k] = f.default;
   return { kind, p };
 }
+/** A chosen command of a program gives the key its name and symbol, unless the user set their own. */
+export function dress(t: Tile, old?: Action) {
+  const find = (a?: Action) => (a?.kind.startsWith('pack.') ? kindOf(a)?.fields[0].options?.find((o) => o[0] === a.p?.cmd) : undefined);
+  const [was, is] = [find(old), find(t.press)];
+  if (!t.title || t.title === was?.[1]) t.title = is?.[1] ?? '';
+  if (!t.icon || t.icon_auto) {
+    const i = is?.[2];
+    if (is || was) Object.assign(t, { icon: i ? (i.includes(':') ? i : `lucide:${i}`) : '', icon_auto: !!i });
+  }
+}
+export const newDial = (d: Partial<Dial> = {}): Dial => ({
+  name: '', left: { kind: '' }, right: { kind: '' }, press: { kind: '' }, speed: 1, accel: false, ...clone(d),
+});
 export const newTile = (kind = ''): Tile => ({
   title: '', title_pos: 'bottom', title_size: 16, title_color: '#ffffff', bg: '#16181d', icon: '', icon_auto: false,
   icon_on: '', icon_color: '', icon_scale: 100, press: kind ? newAction(kind) : { kind: '' }, hold: { kind: '' },
 });
 export const newPage = (name: string, parent: string | null = null): Page => ({
   id: uid(), name, parent, keys: Array(10).fill(null), strip: Array(4).fill(null),
-  dials: Array.from({ length: 4 }, () => ({ left: { kind: '' }, right: { kind: '' }, press: { kind: '' } })), wallpaper: '',
+  dials: Array.from({ length: 4 }, () => newDial()), wallpaper: '',
 });
 
 let n = 0;
@@ -143,25 +164,28 @@ export function setTile(s: Sel, t: Tile | null) {
   else if (s.type === 'strip') page().strip[s.i] = t;
 }
 
-const PAIRS: Record<string, [string, string, string]> = {
-  vol: ['vol.down', 'vol.up', 'vol.mute'], mic: ['mic.down', 'mic.up', 'mic.mute'],
-};
+export const presetDial = ({ name, left, right, press, accel }: KnobPreset) => newDial({ name, left, right, press, accel: !!accel });
+
+/** The knob setup that fits an action from the library. */
 export function dialFor(kind: string): Dial {
-  const none = { kind: '' };
-  const pair = PAIRS[kind.split('.')[0]];
-  if (pair) return { left: newAction(pair[0]), right: newAction(pair[1]), press: newAction(pair[2]) };
-  const dir = (a: string, b: string) => {
-    const make = (m: string) => { const x = newAction(kind); x.p![a] = m; return x; };
-    return { left: make(b.split('|')[0]), right: make(b.split('|')[1]) };
-  };
-  if (kind === 'mouse.scroll') return { ...dir('dir', 'up|down'), press: { kind: 'mouse.click', p: { button: 'middle' } } };
-  if (kind.startsWith('page.')) return { left: newAction('page.prev'), right: newAction('page.next'), press: newAction('page.first') };
-  if (kind === 'deck.brightness') return { ...dir('mode', 'down|up'), press: newAction('deck.sleep') };
-  if (kind === 'discord.input') return { ...dir('mode', 'down|up'), press: newAction('discord.mute') };
-  if (kind === 'discord.output') return { ...dir('mode', 'down|up'), press: newAction('discord.deafen') };
-  if (kind === 'vol.app') return { ...dir('mode', 'down|up'), press: (() => { const x = newAction(kind); x.p!.mode = 'mute'; return x; })() };
-  if (kind.startsWith('media.')) return { left: newAction('media.prev'), right: newAction('media.next'), press: newAction('media.play') };
-  return { left: none, right: none, press: newAction(kind) };
+  const uses = (k: KnobPreset, x: string) => k.left.kind === x || k.right.kind === x;
+  const same = S.presets.knobs.find((k) => uses(k, kind));
+  if (same) return presetDial(same);
+  if (kind.startsWith('media.')) return presetDial(S.presets.knobs.find((k) => uses(k, 'media.next'))!);
+  if (kind.startsWith('vol.') || kind.startsWith('mic.')) return dialFor(kind.slice(0, 4) + 'up');
+  return newDial({ press: newAction(kind) });
+}
+
+/** Builds a profile from the ready-made ones. */
+export function addTemplate(x: ProfilePreset) {
+  const p = newPage('Home');
+  const tile = (t: Partial<Tile>): Tile => ({ ...newTile(), ...clone(t) });
+  p.keys = x.keys.map(tile);
+  p.strip = x.strip.map(tile);
+  p.dials = x.dials.map((n) => presetDial(S.presets.knobs.find((k) => k.name === n)!));
+  const prof: Profile = { id: uid(), name: x.name, apps: [...x.apps], pages: [p] };
+  S.cfg.profiles.push(prof);
+  goto(prof.id, p.id);
 }
 
 /** Puts an action from the library on a control. */
@@ -171,6 +195,7 @@ export function place(kind: string, s: Sel) {
   } else {
     const old = tileAt(s);
     const t = newTile(kind);
+    dress(t);
     if (old) Object.assign(t, { bg: old.bg, title_color: old.title_color, title_size: old.title_size, title_pos: old.title_pos });
     if (kind === 'folder.enter') {
       const f = newPage('New folder', page().id);
@@ -212,7 +237,7 @@ export function paste() {
 }
 export function clear(s = S.sel) {
   if (!s) return;
-  if (s.type === 'dial') page().dials[s.i] = { left: { kind: '' }, right: { kind: '' }, press: { kind: '' } };
+  if (s.type === 'dial') page().dials[s.i] = newDial();
   else setTile(s, null);
 }
 
@@ -280,6 +305,7 @@ export async function boot() {
   const s = await invoke<any>('start');
   S.cfg = s.config;
   S.catalog = s.catalog;
+  S.presets = s.presets;
   S.profile = s.config.active_profile;
   S.page ||= profile().pages[0].id;
   Object.assign(S, {

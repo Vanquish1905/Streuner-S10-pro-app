@@ -35,7 +35,7 @@
       ondblclick: () => {
         if (s.type === 'key') { call('press', { input: { t: 'key', i: s.i, down: true } }); call('press', { input: { t: 'key', i: s.i, down: false } }); }
         else if (s.type === 'strip') call('press', { input: { t: 'touch', i: s.i } });
-        else call('press', { input: { t: 'push', i: s.i, down: true } });
+        else for (const down of [true, false]) call('press', { input: { t: 'push', i: s.i, down } });
       },
       ondragstart: (e: DragEvent) => { S.drag = { from: s }; e.dataTransfer!.setData('text/plain', ''); e.dataTransfer!.effectAllowed = 'move'; },
       ondragend: () => { S.drag = null; over = ''; },
@@ -46,7 +46,7 @@
   }
   const dialText = (i: number) => {
     const d = page().dials[i];
-    return kindOf(d.right)?.name ?? kindOf(d.press)?.name ?? '';
+    return d.name || (kindOf(d.right)?.name ?? kindOf(d.press)?.name ?? '');
   };
 </script>
 
@@ -73,7 +73,8 @@
     {#each Array(4) as _, i}
       {@const s = { type: 'dial', i } as Sel}
       <div class="dial">
-        <button class="knob" class:sel={isSel(s)} class:over={over === id(s)} class:down={S.pressed === id(s)} draggable="true" aria-label="Knob {i + 1}: {dialText(i) || 'empty'}" {...bind(s)}>
+        <button class="knob" class:sel={isSel(s)} class:over={over === id(s)} class:down={S.pressed === id(s)} draggable="true" title="Scroll here to turn the knob"
+          onwheel={(e) => { e.preventDefault(); call('press', { input: { t: 'turn', i, dir: e.deltaY < 0 ? 1 : -1 } }); }} aria-label="Knob {i + 1}: {dialText(i) || 'empty'}" {...bind(s)}>
           <span class="cap"></span>
         </button>
         <span class="label">{dialText(i) || 'Empty knob'}</span>

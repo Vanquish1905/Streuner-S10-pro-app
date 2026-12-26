@@ -9,9 +9,21 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **88 actions**: open apps, websites and files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system,
-  live displays (clock, volume, CPU, memory), timers, sounds, web requests and multi-step actions
-- **Everything on the deck is usable**: 10 keys (press and hold), 4 touch fields, swiping, and 4 knobs (left, right, press)
+- **149 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+  web requests and multi-step actions
+- **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
+  held, or until the next press
+- **Mouse**: move to a point, click there, drag, hold a button, or move along the X or Y axis with a knob
+- **Games**: keys are held for as long as you hold the deck key. Ready-made keys for Minecraft and other games, your own keys
+  for abilities and ults, mute, and a knob for the sound of the game in front
+- **Clips**: Medal, FTHR Clips, OBS replay, Xbox Game Bar, NVIDIA, Discord and others
+- **Drawing and editing**: Photoshop, GIMP, Krita and Paint with brush size, opacity, zoom and undo on the knobs; video editors too
+- **Home Assistant**: lights, colors, scenes, sockets, blinds, heating, speakers and sensors, with their state on the key
+- **Live display**: clock, date, weather, music, countdown, CPU, GPU, memory, disk, internet speed, ping, battery, sensors, or the
+  output of your own command
+- **Knobs**: turn, press, hold, and hold and turn. Each knob can have several functions to switch between, its own speed, and
+  shows its value on the strip above it
+- **Ready-made profiles**: open the profile menu and choose **Ready-made profiles**
 - **Apps**: finds every app on the PC, suggests some, and is searchable. The key gets the app's own icon and name
 - **Websites**: the key gets the site's logo. You can always choose another icon
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
@@ -49,12 +61,30 @@ This needs the repository to be public. While it is private, add a read-only tok
 2. Start **Actions > Build > Run workflow** on `main`. It builds all installers and publishes them as a release.
 
 Nothing is built automatically, because builds of private repositories use up GitHub Actions minutes. You can also build
-on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.2.0`.
+on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.2.1`.
 
 ## Discord and OBS
 
 **Settings > Discord** and **Settings > OBS Studio** show the few steps each needs. Without a Discord connection, a Discord
 key can press a backup shortcut that you also set in Discord.
+
+## Home Assistant
+
+1. In Home Assistant, click your name, choose **Security**, and create a **long-lived access token**.
+2. In S10 Studio, enter the address and the token in **Settings > Home Assistant** and click **Connect**.
+3. Put a Home Assistant action on a key or knob and choose the device from the list.
+
+The token stays on your PC and is only sent to your Home Assistant.
+
+## Medal, FTHR Clips and other programs
+
+These are controlled through their shortcuts. If you changed a shortcut in the program, enter yours under **My own keys** on the
+deck key. For FTHR Clips, set a shortcut in FTHR Clips and enter the same one in S10 Studio.
+
+## Games
+
+The deck presses normal keyboard keys. Some games with anti-cheat ignore or forbid simulated keys and macros, so check the rules
+of the game before you use macros online.
 
 ## Startup picture
 
@@ -64,6 +94,9 @@ writes, but the manufacturer warns that a failed write can damage a deck. The ot
 ## Known limits
 
 - Linux on Wayland: switching profiles by program doesn't work, because Wayland doesn't tell which window is in front.
+- Linux on Wayland: the app can't read the mouse position there, so enter points yourself.
+- The brush drag for Photoshop works on Windows only. GPU load works with NVIDIA cards, and on Linux also with AMD.
+- The weather tile asks open-meteo.com for the place you enter. Nothing is sent if you don't use it.
 - Animated GIFs show their first frame.
 
 ## Development
@@ -81,10 +114,13 @@ npm run tauri dev
 | --- | --- |
 | Actions shown in the app | `shared/actions.json` |
 | Device protocol | `src-tauri/src/protocol.rs`, `device.rs` |
-| What actions do | `src-tauri/src/actions.rs`, `platform/` |
+| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `ha.rs`, `feeds.rs`, `platform/` |
+| Knob presets and ready-made profiles | `shared/presets.json` |
 | Interface | `src/` |
 
 ## Credits
+
+Made by [Vanquish1905](https://github.com/Vanquish1905) and Claude.
 
 Protocol knowledge comes from the public work on this deck family: mirajazz, opendeck-akp05, the StreamDock Device SDK and the
 AKP05E firmware notes. [OpenDeck](https://github.com/nekename/OpenDeck) was an inspiration.

@@ -7,6 +7,7 @@
   import Library from './ui/Library.svelte';
   import PictureField from './ui/PictureField.svelte';
   import Settings from './ui/Settings.svelte';
+  import Templates from './ui/Templates.svelte';
 
   let failed = $state('');
   let menu = $state<'' | 'profile' | 'page'>('');
@@ -82,7 +83,9 @@
   }
 </script>
 
-<svelte:window onkeydown={keys} oncontextmenu={(e) => !(e.target as HTMLElement).matches('input, textarea') && e.preventDefault()}
+<svelte:window onkeydown={keys}
+  onpointerdown={(e) => { if (menu && !document.querySelector('.menu')?.parentElement?.contains(e.target as Node)) menu = ''; }}
+  oncontextmenu={(e) => !(e.target as HTMLElement).matches('input, textarea') && e.preventDefault()}
   ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} />
 {#if !S.ready}
   <div class="load">{failed || 'Loading…'}</div>
@@ -97,10 +100,11 @@
             <hr />
             <label class="field"><span>Name</span><input bind:value={cur.name} /></label>
             <label class="field"><span>Switch to it while these programs are in front</span>
-              <input placeholder="game, photoshop" value={cur.apps.join(', ')} onchange={(e) => (cur.apps = e.currentTarget.value.split(',').map((x) => x.trim()).filter(Boolean))} />
+              <input placeholder="photoshop, minecraft*" value={cur.apps.join(', ')} onchange={(e) => (cur.apps = e.currentTarget.value.split(',').map((x) => x.trim()).filter(Boolean))} />
               <select aria-label="Add a running program" value="" onchange={(e) => { const a = e.currentTarget.value; if (a && !cur.apps.includes(a)) cur.apps = [...cur.apps, a]; e.currentTarget.value = ''; }}>
                 <option value="">Add a running program…</option>{#each running as r}<option>{r}</option>{/each}</select></label>
             <hr />
+            <button class="main" onclick={() => { S.templates = true; menu = ''; }}><Icon name="layout-grid" size={16} /> Ready-made profiles</button>
             <div class="two"><button onclick={() => addProfile()}>New</button><button onclick={() => addProfile(profile())}>Duplicate</button><button onclick={importProfile}>Import</button><button onclick={exportProfile}>Export</button></div>
             {#if S.cfg.profiles.length > 1}<button class="danger" onclick={() => (sure === 'profile' ? removeProfile() : (sure = 'profile'))}>{sure === 'profile' ? 'Click again to delete' : 'Delete profile'}</button>{/if}
           </div>
@@ -137,12 +141,13 @@
           </div>
         </div>
         <Deck />
-        <p class="dim small">Drag to swap keys. Drop a picture on a key to use it as icon. Double-click to try a key.</p>
+        <p class="dim small">Drag to swap keys or drop pictures on them. Double-click to try a key, scroll on a knob.</p>
       </div>
       <Inspector />
     </main>
   </div>
   {#if S.settings}<Settings />{/if}
+  {#if S.templates}<Templates />{/if}
   <div class="toasts" role="status">{#each S.toasts as t (t.id)}<div class:good={t.good}><Icon name={t.good ? 'circle-check' : 'circle-exclamation-point'} size={17} />{t.text}</div>{/each}</div>
 {/if}
 

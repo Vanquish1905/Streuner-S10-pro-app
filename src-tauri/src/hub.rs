@@ -2,6 +2,7 @@
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
@@ -13,7 +14,7 @@ use crate::{
     device, discord, obs,
     platform::Level,
     protocol::Input,
-    render::Renderer,
+    render::{Live, Renderer},
     sound,
 };
 
@@ -25,6 +26,10 @@ pub struct Status {
     pub ram: f32,
     pub discord: discord::State,
     pub obs: obs::State,
+    /// Answers for live tiles, by `feeds::key`.
+    pub feeds: BTreeMap<String, Live>,
+    /// Controls whose macro is running or whose key is held down.
+    pub active: BTreeSet<Origin>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -49,6 +54,8 @@ pub enum Msg {
     /// Page, brightness and similar actions that only the engine can do.
     Deck(Action, Origin),
     Failed(Origin),
+    /// Live tiles of this kind should ask again soon.
+    Stale(&'static str),
     Goto { profile: String, page: String },
     GuiOpened,
     BootPicture(Vec<u8>, Sender<Result<(), String>>),

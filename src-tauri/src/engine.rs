@@ -2,19 +2,21 @@
 
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
         atomic::Ordering,
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::{channel, Receiver, RecvTimeoutError, Sender},
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 use crate::{
     actions,
-    config::{Action, Config, Page, Tile},
+    config::{Action, Config, Dial, Page, Tile},
     device::Out,
+    feeds,
     hub::{Msg, Shared, Status},
     platform as os,
     protocol::{self as proto, Input, KEYS, STRIP, TILES},
@@ -82,7 +84,21 @@ pub struct Engine {
     /// Profile to return to when the program that triggered a switch is no longer in front.
     auto_from: Option<String>,
     brightness: u8,
+    /// Knobs whose function is shown on the strip for a moment.
+    flash: HashMap<usize, (Instant, String, Action)>,
+    /// Which function of a knob is chosen, by origin.
+    modes: HashMap<String, usize>,
+    /// When each knob was last turned, to notice quick turns.
+    turned: [Option<Instant>; STRIP],
+    /// One worker per knob, so its steps stay in order.
+    turners: [Option<Sender<(Action, String, u32)>>; STRIP],
+    /// When live tiles ask again, by `feeds::key`.
+    due: HashMap<String, Instant>,
+    asking: Arc<Mutex<HashSet<String>>>,
 }
+
+/// Position of knob presses in the list of held controls, after the keys.
+const PUSH: usize = KEYS;
 
 fn clock(d: Duration) -> String {
     let s = d.as_secs();
@@ -98,6 +114,8 @@ impl Engine {
             cfg, hub, connected: false, overlay: None, detached: false, sent: [0; TILES], gui: [0; TILES],
             held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
+            flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
+            due: HashMap::new(), asking: Default::default(),
         };
         e.page = e.first_page();
         e
@@ -135,6 +153,7 @@ impl Engine {
                 tick = Instant::now() + Duration::from_secs(1);
                 self.tick();
             }
+            self.ask();
             self.draw();
         }
     }
@@ -193,7 +212,7 @@ impl Engine {
         for (_, h) in self.held.drain() {
             if h.momentary {
                 let hub = self.hub.clone();
-                std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, false)));
+                std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, &h.origin, false)));
             }
         }
     }
@@ -228,6 +247,7 @@ impl Engine {
                 self.tell_position();
             }
             Msg::Refresh => {}
+            Msg::Stale(prefix) => self.due.retain(|k, _| !k.starts_with(prefix)),
             Msg::Deck(a, origin) => self.deck_action(&a, &origin),
             Msg::Failed(origin) => {
                 if let Some(i) = self.tile_of(&origin) {
@@ -346,6 +366,7 @@ impl Engine {
             (true, Some(Overlay::Lock)) => {}
             (true, _) => {
                 self.release_all();
+                crate::macros::stop_all(&self.hub);
                 self.leave();
                 self.enter(Overlay::Lock);
             }
@@ -384,7 +405,7 @@ impl Engine {
             return; // don't switch away while the user edits a profile
         }
         let hit = self.cfg.profiles.iter()
-            .find(|p| p.apps.iter().any(|a| a.trim().trim_end_matches(".exe").eq_ignore_ascii_case(&app)))
+            .find(|p| p.apps.iter().any(|a| same_app(a, &app)))
             .map(|p| p.id.clone());
         match hit {
             Some(id) if id != self.cfg.active_profile => {
@@ -452,7 +473,7 @@ impl Engine {
         match input {
             Input::Key { i, down: true } => {
                 let Some(tile) = self.page().keys.get(i).cloned().flatten() else { return };
-                self.press(i, tile, self.origin("k", i));
+                self.press(i, tile, self.origin("k", i), false);
             }
             Input::Key { i, down: false } => self.release(i),
             Input::Touch { i } => {
@@ -461,15 +482,17 @@ impl Engine {
                 }
             }
             Input::Turn { i, dir } => {
-                let Some(d) = self.page().dials.get(i) else { return };
-                let a = if dir > 0 { d.right.clone() } else { d.left.clone() };
-                self.start(a, self.origin("d", i));
+                if i < STRIP {
+                    self.turn(i, dir > 0);
+                }
             }
             Input::Push { i, down: true } => {
-                let Some(d) = self.page().dials.get(i) else { return };
-                self.start(d.press.clone(), self.origin("d", i));
+                let Some(d) = self.page().dials.get(i).cloned() else { return };
+                let turns = !d.push_left.is_none() || !d.push_right.is_none();
+                let tile = Tile { press: d.press, hold: d.hold, ..Default::default() };
+                self.press(PUSH + i, tile, self.origin("d", i), turns);
             }
-            Input::Push { .. } => {}
+            Input::Push { i, down: false } => self.release(PUSH + i),
             Input::Swipe { right } => {
                 if self.cfg.settings.swipe_pages {
                     // Like on a phone: swiping left shows the next page.
@@ -479,12 +502,67 @@ impl Engine {
         }
     }
 
-    fn press(&mut self, i: usize, tile: Tile, origin: String) {
+    fn turn(&mut self, i: usize, right: bool) {
+        let Some(d) = self.page().dials.get(i).cloned() else { return };
+        let origin = self.origin("d", i);
+        let pushed = self.held.get(&(PUSH + i)).is_some_and(|h| !h.momentary)
+            && !(d.push_left.is_none() && d.push_right.is_none());
+        let mode = self.mode(&origin, &d);
+        let (name, l, r) = match d.more.get(mode.wrapping_sub(1)) {
+            _ if pushed => ("", &d.push_left, &d.push_right),
+            Some(t) => (t.name.as_str(), &t.left, &t.right),
+            None => (d.name.as_str(), &d.left, &d.right),
+        };
+        if pushed {
+            self.held.get_mut(&(PUSH + i)).unwrap().fired = true; // turning is not a press any more
+        }
+        let a = if right { r } else { l }.clone();
+        if a.is_none() {
+            return;
+        }
+        let quick = self.turned[i].replace(Instant::now()).map_or(Duration::MAX, |t| t.elapsed());
+        let boost = match quick.as_millis() {
+            _ if !d.accel => 1,
+            0..=35 => 5,
+            36..=70 => 3,
+            71..=120 => 2,
+            _ => 1,
+        };
+        self.flash.insert(i, (Instant::now(), name.into(), a.clone()));
+        let hub = self.hub.clone();
+        let tx = self.turners[i].get_or_insert_with(|| {
+            let (tx, rx) = channel::<(Action, String, u32)>();
+            std::thread::spawn(move || {
+                let mut next = None;
+                while let Some((a, origin, mut n)) = next.take().or_else(|| rx.recv().ok()) {
+                    // Steps that piled up meanwhile become one big step, so a knob never lags behind.
+                    while let Ok(m) = rx.try_recv() {
+                        if m.0 != a || m.1 != origin {
+                            next = Some(m);
+                            break;
+                        }
+                        n += m.2;
+                    }
+                    report(&hub, &origin, actions::turn(&hub, &a, &origin, n));
+                }
+            });
+            tx
+        });
+        let _ = tx.send((a, origin, d.speed.clamp(1, 50) * boost));
+    }
+
+    /// The chosen function of a knob; 0 is the normal one.
+    fn mode(&self, origin: &str, d: &Dial) -> usize {
+        self.modes.get(origin).map_or(0, |m| m % (d.more.len() + 1))
+    }
+
+    /// `wait` delays the action until release, because holding or turning may come next.
+    fn press(&mut self, i: usize, tile: Tile, origin: String, wait: bool) {
         let momentary = actions::is_momentary(&tile.press);
-        let waits = !momentary && (!tile.hold.kind.is_empty() || resets(&tile.press.kind));
+        let waits = !momentary && (wait || !tile.hold.kind.is_empty() || resets(&tile.press.kind));
         if momentary {
             let (hub, a, o) = (self.hub.clone(), tile.press.clone(), origin.clone());
-            std::thread::spawn(move || report(&hub, &o, actions::momentary(&hub, &a, true)));
+            std::thread::spawn(move || report(&hub, &o, actions::momentary(&hub, &a, &o, true)));
         } else if !waits {
             self.start(tile.press.clone(), origin.clone());
         }
@@ -495,7 +573,7 @@ impl Engine {
         let Some(h) = self.held.remove(&i) else { return };
         if h.momentary {
             let hub = self.hub.clone();
-            std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, false)));
+            std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, &h.origin, false)));
         } else if !h.fired {
             self.start(h.tile.press, h.origin);
         }
@@ -510,7 +588,7 @@ impl Engine {
             let (tile, origin) = (h.tile.clone(), h.origin.clone());
             if !tile.hold.kind.is_empty() {
                 self.start(tile.hold, origin);
-            } else {
+            } else if i < KEYS {
                 self.watches.remove(&origin);
                 self.counters.remove(&counter_name(&tile.press, &origin));
             }
@@ -551,6 +629,29 @@ impl Engine {
                 self.raw(vec![proto::brightness(self.brightness)]);
                 self.hub.event("brightness", json!(self.brightness));
             }
+            "deck.knob" => {
+                let i = match a.num("knob", 0.0) as usize {
+                    0 => origin.rsplit("/d").next().and_then(|n| n.parse().ok()).unwrap_or(0),
+                    n => n - 1,
+                };
+                let (at, Some(d)) = (self.origin("d", i), self.page().dials.get(i).cloned()) else { return };
+                let m = (self.mode(&at, &d) + 1) % (d.more.len() + 1);
+                let (name, show) = match d.more.get(m.wrapping_sub(1)) {
+                    Some(t) => (t.name.clone(), t.right.clone()),
+                    None => (d.name.clone(), d.right.clone()),
+                };
+                self.modes.insert(at, m);
+                self.flash.insert(i, (Instant::now(), name, show));
+            }
+            "flow.cycle" => {
+                let steps = a.steps();
+                let n = self.counters.entry(format!("{origin}#")).or_default();
+                let i = *n as usize;
+                *n += 1.0;
+                if !steps.is_empty() {
+                    self.start(steps[i % steps.len()].clone(), format!("{origin}+"));
+                }
+            }
             "info.timer" => {
                 let w = self.watches.entry(origin.into()).or_default();
                 if w.rang { *w = Watch::default() } else { w.toggle() }
@@ -580,17 +681,19 @@ impl Engine {
 
     fn live(&self, a: &Action, origin: &str, st: &Status) -> Live {
         let lit = |on: bool| Live { on, ..Default::default() };
-        let pct = |v: f32| format!("{}%", (v * 100.0).round());
+        let level = |v: f32| Live { big: Some(format!("{}%", (v * 100.0).round())), bar: Some(v), ..Default::default() };
+        let text = |s: String| Live { big: Some(s), ..Default::default() };
+        let ask = || st.feeds.get(&feeds::key(a)).cloned();
         let now = chrono::Local::now();
         let d = &st.discord;
         let o = &st.obs;
         match a.kind.as_str() {
             "vol.mute" => lit(st.out.muted),
             "mic.mute" | "mic.ptt" | "mic.ptm" => lit(st.mic.muted),
-            "info.volume" => Live { on: st.out.muted, big: Some(pct(st.out.volume)), bar: Some(st.out.volume) },
-            "info.mic" => Live { on: st.mic.muted, big: Some(pct(st.mic.volume)), bar: Some(st.mic.volume) },
-            "info.cpu" => Live { on: false, big: Some(pct(st.cpu)), bar: Some(st.cpu) },
-            "info.ram" => Live { on: false, big: Some(pct(st.ram)), bar: Some(st.ram) },
+            "info.volume" => Live { on: st.out.muted, ..level(st.out.volume) },
+            "info.mic" => Live { on: st.mic.muted, ..level(st.mic.volume) },
+            "info.cpu" => level(st.cpu),
+            "info.ram" => level(st.ram),
             "info.clock" => {
                 let f = match (a.bool("h12"), a.bool("seconds")) {
                     (false, false) => "%H:%M",
@@ -598,7 +701,9 @@ impl Engine {
                     (true, false) => "%-I:%M\n%p",
                     (true, true) => "%-I:%M:%S\n%p",
                 };
-                Live { big: Some(now.format(f).to_string()), ..Default::default() }
+                // Another time zone is given in hours from here.
+                let there = now.naive_local() + chrono::TimeDelta::minutes((a.num("offset", 0.0).clamp(-26.0, 26.0) * 60.0) as i64);
+                text(there.format(f).to_string())
             }
             "info.date" => Live { big: Some(now.format("%a\n%d.%m.").to_string()), ..Default::default() },
             "info.timer" => {
@@ -610,6 +715,7 @@ impl Engine {
                     on: w.is_some_and(|w| w.rang || w.since.is_some()),
                     big: Some(clock(left)),
                     bar: Some(left.as_secs_f32() / all.as_secs_f32().max(1.0)),
+                    ..Default::default()
                 }
             }
             "info.stopwatch" => {
@@ -617,7 +723,7 @@ impl Engine {
                 Live {
                     on: w.is_some_and(|w| w.since.is_some()),
                     big: Some(clock(w.map_or(Duration::ZERO, Watch::elapsed))),
-                    bar: None,
+                    ..Default::default()
                 }
             }
             "info.counter" => {
@@ -637,8 +743,87 @@ impl Engine {
             "obs.studio" => lit(o.studio),
             "obs.mute" => lit(o.inputs.get(a.str("source")).copied().unwrap_or(false)),
             "flow.toggle" | "key.switch" => lit(self.toggles.get(origin).copied().unwrap_or(false)),
+            "info.text" => text(match a.str("text") {
+                "" => "Text".into(),
+                t => t.into(),
+            }),
+            "info.until" => until(a.str("date"), now.naive_local()),
+            "info.dice" => ask().unwrap_or_default(),
+            "macro.run" | "key.repeat" | "key.latch" | "mouse.latch" | "game.key" => lit(st.active.contains(origin)),
+            k if k.starts_with("ha.") => ask().unwrap_or_default(),
+            _ if feeds::every(a).is_some() => ask().unwrap_or_else(|| text("…".into())),
             _ => Live::default(),
         }
+    }
+
+    /// Refreshes the live tiles of the current page that are due.
+    fn ask(&mut self) {
+        let hidden = !self.connected || matches!(self.overlay, Some(Overlay::Sleep));
+        if hidden && !self.hub.gui.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        let page = self.page();
+        let wanted: Vec<(String, Action, u64)> = page.keys.iter().chain(&page.strip).flatten()
+            .filter_map(|t| Some((feeds::key(&t.press), t.press.clone(), feeds::every(&t.press)?)))
+            .filter(|(k, ..)| self.due.get(k).is_none_or(|d| *d <= now)).collect();
+        if self.due.len() > 200 {
+            self.due.clear(); // left over from editing
+        }
+        for (key, a, secs) in wanted {
+            if !self.asking.lock().unwrap().insert(key.clone()) {
+                continue; // the last answer is still on its way
+            }
+            self.due.insert(key.clone(), now + Duration::from_secs(secs) - Duration::from_millis(200));
+            let (hub, asking) = (self.hub.clone(), self.asking.clone());
+            std::thread::spawn(move || {
+                let r = feeds::fetch(&hub, &a);
+                // Say what is wrong once, not every few seconds.
+                static TOLD: Mutex<Option<String>> = Mutex::new(None);
+                if let Err(e) = r.as_ref().map_err(|e| e.clone()).map(|_| ()) {
+                    let mut told = TOLD.lock().unwrap();
+                    if !e.is_empty() && told.as_ref() != Some(&e) {
+                        eprintln!("{}: {e}", a.kind);
+                        hub.toast(&e);
+                        *told = Some(e);
+                    }
+                }
+                let live = r.unwrap_or_else(|e| match e.is_empty() {
+                    true => Live::default(), // nothing chosen yet, so the normal symbol is best
+                    false => Live { big: Some("–".into()), ..Default::default() },
+                });
+                hub.update(|s| {
+                    if s.feeds.len() > 200 {
+                        s.feeds.clear();
+                    }
+                    s.feeds.insert(key.clone(), live);
+                });
+                asking.lock().unwrap().remove(&key);
+            });
+        }
+    }
+
+    /// What the strip shows while the knob below it is turned.
+    fn knob(&self, i: usize, name: &str, a: &Action, st: &Status) -> (Tile, Live) {
+        let shown = match a.kind.as_str() {
+            k if k.starts_with("vol.") && k != "vol.app" && k != "vol.front" => "info.volume",
+            k if k.starts_with("mic.") => "info.mic",
+            k => k,
+        };
+        let live = if a.kind == "deck.brightness" {
+            let v = self.brightness as f32 / 100.0;
+            Live { big: Some(format!("{}%", self.brightness)), bar: Some(v), ..Default::default() }
+        } else if shown.starts_with("info.") {
+            self.live(&Action { kind: shown.into(), p: a.p.clone() }, &self.origin("d", i), st)
+        } else {
+            Live::default()
+        };
+        let auto = || match a.str("cmd").split_once('|') {
+            Some((_, label)) => label.to_string(),
+            None => render::KINDS.get(&a.kind).map(|k| k.name.clone()).unwrap_or_default(),
+        };
+        let title = if name.is_empty() { auto() } else { name.into() };
+        (Tile { title, press: a.clone(), title_size: 15, ..Default::default() }, live)
     }
 
     /// Everything that decides how a tile looks.
@@ -647,6 +832,10 @@ impl Engine {
         if self.alerts.contains_key(&i) {
             let t = Tile { icon: "lucide:triangle-alert".into(), icon_color: "#ff5464".into(), ..Default::default() };
             return (Some(t), String::new(), Live::default());
+        }
+        if let Some((_, name, a)) = i.checked_sub(KEYS).and_then(|n| self.flash.get(&n)).filter(|_| self.cfg.settings.knob_display) {
+            let (tile, live) = self.knob(i - KEYS, name, a, st);
+            return (Some(tile), page.wallpaper.clone(), live);
         }
         let (tile, slot, n) = if i < KEYS { (&page.keys[i], "k", i) } else { (&page.strip[i - KEYS], "s", i - KEYS) };
         let live = tile.as_ref().map(|t| self.live(&t.press, &self.origin(slot, n), st)).unwrap_or_default();
@@ -676,6 +865,7 @@ impl Engine {
 
     fn draw(&mut self) {
         self.alerts.retain(|_, t| t.elapsed() < Duration::from_millis(1500));
+        self.flash.retain(|_, f| f.0.elapsed() < Duration::from_millis(1300));
         let gui = self.hub.gui.load(Ordering::Relaxed);
         let mode = self.overlay.map(|o| self.screen(o).0.to_string());
         let seamless = self.cfg.settings.seamless && mode.as_deref() == Some("picture");
@@ -720,6 +910,27 @@ impl Engine {
 }
 
 
+/// Compares a program name from the settings; `*` at the end stands for anything.
+fn same_app(want: &str, app: &str) -> bool {
+    let (want, app) = (want.trim().to_lowercase(), app.to_lowercase());
+    match want.strip_suffix('*') {
+        Some(start) => !start.is_empty() && app.starts_with(start),
+        None => want.trim_end_matches(".exe") == app,
+    }
+}
+
+fn until(date: &str, now: chrono::NaiveDateTime) -> Live {
+    let Ok(d) = chrono::NaiveDateTime::parse_from_str(date.get(..16).unwrap_or(""), "%Y-%m-%dT%H:%M") else {
+        return Live { big: Some("Pick\na date".into()), ..Default::default() };
+    };
+    let s = (d - now).num_seconds();
+    let big = match s.abs() {
+        n if n >= 86400 => format!("{} {}\n{} h", n / 86400, if n < 2 * 86400 { "day" } else { "days" }, n / 3600 % 24),
+        n => clock(Duration::from_secs(n as u64)),
+    };
+    Live { on: s <= 0, big: Some(big), ..Default::default() }
+}
+
 fn resets(kind: &str) -> bool {
     matches!(kind, "info.timer" | "info.stopwatch" | "info.counter")
 }
@@ -760,11 +971,7 @@ mod tests {
         hub::{DeviceInfo, Hub},
         render::Renderer,
     };
-    use std::sync::{
-        atomic::AtomicBool,
-        mpsc::channel,
-        Arc, Mutex, RwLock,
-    };
+    use std::sync::{atomic::AtomicBool, RwLock};
 
     struct Rig {
         hub: Shared,
@@ -986,8 +1193,11 @@ mod tests {
     /// Every action in the menu must be known to the program.
     #[test]
     fn every_catalog_action_is_implemented() {
-        let src = [include_str!("actions.rs"), include_str!("engine.rs")].concat();
+        let src = [include_str!("actions.rs"), include_str!("engine.rs"), include_str!("ha.rs"), include_str!("feeds.rs")].concat();
         for k in render::KINDS.keys() {
+            if k.starts_with("pack.") {
+                continue; // checked in presets_and_shortcuts_are_valid
+            }
             let sys = k.strip_prefix("sys.");
             if let Some(s) = sys {
                 assert!(include_str!("platform/linux.rs").contains(&format!("\"{s}\"")), "{k}");
@@ -998,4 +1208,177 @@ mod tests {
         }
     }
 
+    /// Every shortcut the app offers must exist on both systems, and every preset must use known actions.
+    #[test]
+    fn presets_and_shortcuts_are_valid() {
+        let cats: serde_json::Value = serde_json::from_str(render::CATALOG).unwrap();
+        let ok = |s: &str| {
+            let c = os::codes(s);
+            !c.is_empty() && c.iter().all(|c| c.starts_with("Char") || os::has_key(c))
+        };
+        let mut packs = 0;
+        for a in cats.as_array().unwrap().iter().flat_map(|c| c["actions"].as_array().unwrap()) {
+            if a["kind"].as_str().unwrap().starts_with("pack.") {
+                for o in a["fields"][0]["options"].as_array().unwrap() {
+                    assert!(ok(o[0].as_str().unwrap()), "{o}");
+                    if let Some(i) = o[2].as_str() {
+                        let i = if i.contains(':') { i.into() } else { format!("lucide:{i}") };
+                        assert!(render::icons_json().contains(&format!("\"{i}\"")), "{i}");
+                    }
+                    packs += 1;
+                }
+            }
+        }
+        assert!(packs > 200);
+        let p: serde_json::Value = serde_json::from_str(render::PRESETS).unwrap();
+        let check = |a: &serde_json::Value| {
+            let a: Action = serde_json::from_value(a.clone()).unwrap();
+            assert!(a.is_none() || render::KINDS.contains_key(&a.kind), "{a:?}");
+            assert!(!a.kind.starts_with("pack.") || ok(a.str("cmd")), "{a:?}");
+        };
+        let names: Vec<_> = p["knobs"].as_array().unwrap().iter().map(|k| k["name"].clone()).collect();
+        for k in p["knobs"].as_array().unwrap() {
+            ["left", "right", "press"].iter().for_each(|x| check(&k[x]));
+        }
+        for v in p["profiles"].as_array().unwrap() {
+            v["keys"].as_array().unwrap().iter().chain(v["strip"].as_array().unwrap()).for_each(|t| check(&t["press"]));
+            assert!(v["dials"].as_array().unwrap().iter().all(|d| names.contains(d)));
+        }
+    }
+
+    fn scene(name: &str) -> Action {
+        act("obs.scene", json!({"scene": name}))
+    }
+
+    fn next_scene(r: &Rig) -> String {
+        match r.obs.recv_timeout(Duration::from_secs(3)) {
+            Ok(crate::obs::Cmd::Request(_, v)) => v["sceneName"].as_str().unwrap().into(),
+            x => panic!("{x:?}"),
+        }
+    }
+
+    #[test]
+    fn knobs_do_more_than_turn() {
+        let r = rig("knobs", |c, _| {
+            c.profiles[0].pages[0].dials[1] = Dial {
+                left: scene("left"), right: scene("right"), press: act("deck.knob", json!({"knob": "0"})), hold: scene("hold"),
+                push_right: scene("push"), speed: 2,
+                more: vec![crate::config::Turn { name: "B".into(), left: scene("left2"), right: scene("right2") }],
+                ..Default::default()
+            };
+        });
+        r.hub.update(|s| s.obs.connected = true);
+        let normal = r.tile(KEYS + 1);
+        r.send(Input::Turn { i: 1, dir: 1 });
+        assert_eq!((next_scene(&r), next_scene(&r)), ("right".into(), "right".into()));
+        r.until("strip shows the knob", |r| r.tile(KEYS + 1) != normal);
+        // Turning while held is its own function, and is not a press.
+        r.send(Input::Push { i: 1, down: true });
+        r.send(Input::Turn { i: 1, dir: 1 });
+        assert_eq!((next_scene(&r), next_scene(&r)), ("push".into(), "push".into()));
+        r.send(Input::Push { i: 1, down: false });
+        r.send(Input::Turn { i: 1, dir: -1 });
+        assert_eq!((next_scene(&r), next_scene(&r)), ("left".into(), "left".into()));
+        r.send(Input::Push { i: 1, down: true });
+        assert_eq!(next_scene(&r), "hold");
+        r.send(Input::Push { i: 1, down: false });
+        // A short press goes to the second function.
+        r.send(Input::Push { i: 1, down: true });
+        r.send(Input::Push { i: 1, down: false });
+        std::thread::sleep(Duration::from_millis(100));
+        r.send(Input::Turn { i: 1, dir: 1 });
+        assert_eq!((next_scene(&r), next_scene(&r)), ("right2".into(), "right2".into()));
+        r.until("strip is normal again", |r| r.tile(KEYS + 1) == normal);
+    }
+
+    #[test]
+    fn cycle_runs_one_action_per_press() {
+        let r = rig("cycle", |c, _| {
+            c.profiles[0].pages[0].keys[0] = key("flow.cycle", json!({"steps": [scene("a"), scene("b")]}));
+        });
+        r.hub.update(|s| s.obs.connected = true);
+        for want in ["a", "b", "a"] {
+            r.tap(0);
+            assert_eq!(next_scene(&r), want);
+        }
+    }
+
+    #[test]
+    fn endless_macros_stop_on_the_second_press() {
+        let r = rig("macro", |c, _| {
+            let p = json!({"repeat": "toggle", "events": [{"t": "wait", "ms": 10}]});
+            c.profiles[0].pages[0].keys[0] = key("macro.run", p);
+            let p = json!({"repeat": "held", "events": [{"t": "wait", "ms": 10}]});
+            c.profiles[0].pages[0].keys[1] = key("macro.run", p);
+        });
+        let running = |r: &Rig| r.hub.status.lock().unwrap().active.len();
+        let off = r.tile(0);
+        r.tap(0);
+        r.until("runs and shows it", |r| running(r) == 1 && r.tile(0) != off);
+        r.tap(0);
+        r.until("stopped", |r| running(r) == 0);
+        r.send(Input::Key { i: 1, down: true });
+        r.until("runs while held", |r| running(r) == 1);
+        r.send(Input::Key { i: 1, down: false });
+        r.until("stops on release", |r| running(r) == 0);
+    }
+
+    #[test]
+    fn home_assistant_controls_and_shows_a_light() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = server.local_addr().unwrap().to_string();
+        let calls = Arc::new(Mutex::new(vec![]));
+        let log = calls.clone();
+        std::thread::spawn(move || {
+            let mut level = 0;
+            for mut c in server.incoming().flatten() {
+                let mut b = BufReader::new(c.try_clone().unwrap());
+                let (mut first, mut len, mut auth) = (String::new(), 0, false);
+                b.read_line(&mut first).unwrap();
+                loop {
+                    let mut l = String::new();
+                    b.read_line(&mut l).unwrap();
+                    let l = l.trim().to_lowercase();
+                    if l.is_empty() { break }
+                    auth |= l == "authorization: bearer secret";
+                    if let Some(n) = l.strip_prefix("content-length: ") { len = n.parse().unwrap() }
+                }
+                let mut body = vec![0; len];
+                b.read_exact(&mut body).unwrap();
+                if first.starts_with("POST") {
+                    level = 128;
+                    log.lock().unwrap().push(format!("{} {}", first.split(' ').nth(1).unwrap(), String::from_utf8(body).unwrap()));
+                }
+                let state = if level > 0 { "on" } else { "off" };
+                let out = json!({"state": state, "attributes": {"brightness": level}}).to_string();
+                let code = if auth { "200 OK" } else { "401 Unauthorized" };
+                write!(c, "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
+            }
+        });
+        let r = rig("ha", |c, _| {
+            c.settings.ha_url = at;
+            c.profiles[0].pages[0].keys[0] = key("ha.brightness", json!({"entity": "light.desk", "mode": "up", "value": 10}));
+        });
+        r.hub.secrets.lock().unwrap().ha_token = "secret".into();
+        r.hub.send(Msg::Stale("ha."));
+        let shown = |r: &Rig, t: &str| r.hub.status.lock().unwrap().feeds.values().any(|l| l.big.as_deref() == Some(t));
+        std::thread::sleep(Duration::from_millis(1100));
+        r.hub.send(Msg::Stale("ha."));
+        r.until("off", |r| shown(r, "Off"));
+        r.tap(0);
+        r.until("on", |r| shown(r, "50%"));
+        let c = calls.lock().unwrap();
+        assert!(c[0].starts_with("/api/services/light/turn_on"), "{c:?}");
+        assert!(c[0].contains("light.desk") && c[0].contains("brightness_step_pct"), "{c:?}");
+    }
+
+    #[test]
+    fn program_names_and_dates() {
+        assert!(same_app("GIMP*", "gimp-3.0") && same_app("mspaint.exe", "MSPaint") && !same_app("*", "x") && !same_app("gimp", "gimp-3"));
+        let now = chrono::NaiveDateTime::parse_from_str("2026-01-01T10:00", "%Y-%m-%dT%H:%M").unwrap();
+        assert_eq!(until("2026-01-03T12:30", now).big.as_deref(), Some("2 days\n2 h"));
+        assert_eq!(until("2026-01-01T11:00", now).big.as_deref(), Some("1:00:00"));
+        assert!(until("2025-12-31T10:00", now).on);
+    }
 }

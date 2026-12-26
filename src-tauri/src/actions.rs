@@ -7,21 +7,36 @@ use crate::{
     config::Action,
     discord::Cmd as D,
     hub::{Msg, Shared},
+    macros::{self, Hold},
     obs::Cmd as O,
     platform::{self as os, Change, Res},
+    render::Live,
     sound,
 };
 
 /// Actions that do something while held and something else on release.
 pub fn is_momentary(a: &Action) -> bool {
-    matches!(a.kind.as_str(), "mic.ptt" | "mic.ptm" | "discord.ptt" | "discord.ptm")
-        || a.kind == "key.hotkey" && a.bool("hold")
+    match a.kind.as_str() {
+        "mic.ptt" | "mic.ptm" | "discord.ptt" | "discord.ptm" => true,
+        "key.hotkey" => a.bool("hold"),
+        "game.key" => a.str("mode") == "follow",
+        "macro.run" | "key.repeat" => a.str("repeat") == "held",
+        k => k.starts_with("pack.") && a.bool("follow"),
+    }
 }
+
+/// Shortcuts of a program ("pack."): the chosen command, or the user's own keys for it.
+fn keys(a: &Action) -> &str {
+    if a.kind.starts_with("pack.") && a.str("keys").is_empty() { a.str("cmd") } else { a.str("keys") }
+}
+
+/// Long enough for games, which look at the keyboard only once per picture.
+const GAME_TAP: u64 = 55;
 
 /// Handled by the engine because they change what the deck shows.
 fn is_deck(kind: &str) -> bool {
     ["page.", "folder.enter", "folder.back", "profile.", "deck.", "info.timer", "info.stopwatch", "info.counter",
-     "flow.toggle", "key.switch"].iter().any(|p| kind.starts_with(p))
+     "flow.toggle", "flow.cycle", "key.switch"].iter().any(|p| kind.starts_with(p))
 }
 
 fn change(a: &Action) -> Change {
@@ -77,8 +92,9 @@ fn next_device(input: bool) -> Res {
 }
 
 /// Press and release of a momentary action.
-pub fn momentary(hub: &Shared, a: &Action, down: bool) -> Res {
+pub fn momentary(hub: &Shared, a: &Action, origin: &str, down: bool) -> Res {
     match a.kind.as_str() {
+        "macro.run" | "key.repeat" => macros::momentary(hub, a, origin, down),
         "mic.ptt" => os::change_level(true, Change::Mute(Some(!down))),
         "mic.ptm" => os::change_level(true, Change::Mute(Some(down))),
         "discord.ptt" | "discord.ptm" => {
@@ -91,8 +107,25 @@ pub fn momentary(hub: &Shared, a: &Action, down: bool) -> Res {
                 os::press(a.str("keys"), down)
             }
         }
-        _ => os::press(a.str("keys"), down),
+        _ => os::press(keys(a), down),
     }
+}
+
+/// Runs an action for a knob that was turned by `n` steps. Bigger steps are quicker than many small ones.
+pub fn turn(hub: &Shared, a: &Action, origin: &str, n: u32) -> Res {
+    if n > 1 {
+        for k in ["step", "value", "px", "amount"] {
+            let moves = k != "value" || matches!(a.str("mode"), "up" | "down");
+            if moves && a.p.contains_key(k) {
+                let mut b = a.clone();
+                b.p.insert(k.into(), json!(a.num(k, 1.0) * n as f64));
+                return run(hub, &b, origin, 0);
+            }
+        }
+    }
+    // Skipping five pages at once would only confuse.
+    let n = if is_deck(&a.kind) && a.kind != "info.counter" { 1 } else { n.min(25) };
+    (0..n).try_for_each(|_| run(hub, a, origin, 0))
 }
 
 /// Runs in its own thread, so waiting here never blocks the deck.
@@ -107,9 +140,17 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
     }
     if is_momentary(a) {
         // Without a real "hold" (multi actions, knobs) this is a short press.
-        momentary(hub, a, true)?;
+        if k == "macro.run" || k == "key.repeat" {
+            let mut once = a.clone();
+            once.p.insert("repeat".into(), json!("once"));
+            return macros::run(hub, &once, origin);
+        }
+        if k.starts_with("pack.") || k == "game.key" {
+            return os::tap_for(keys(a), GAME_TAP);
+        }
+        momentary(hub, a, origin, true)?;
         std::thread::sleep(Duration::from_millis(150));
-        return momentary(hub, a, false);
+        return momentary(hub, a, origin, false);
     }
     let step = a.num("step", 2.0) as f32 / 100.0;
     let level = Change::Set(a.num("value", 50.0) as f32 / 100.0);
@@ -127,9 +168,47 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
             os::type_text(need(a, "text", "some text")?)?;
             if a.bool("enter") { os::tap("Enter") } else { Ok(()) }
         }
+        "key.latch" => macros::latch(hub, origin, Hold::Keys(need(a, "keys", "a shortcut")?.into())),
+        "macro.run" | "key.repeat" => macros::run(hub, a, origin),
+        "macro.stop" => {
+            macros::stop_all(hub);
+            Ok(())
+        }
+        "game.key" if a.str("mode") == "toggle" => macros::latch(hub, origin, Hold::Keys(need(a, "keys", "a key")?.into())),
+        "game.key" => os::tap_for(need(a, "keys", "a key")?, a.num("ms", 55.0).clamp(1.0, 10_000.0) as u64),
+
         "mouse.click" => os::mouse_click(a.str("button")),
+        "mouse.latch" => macros::latch(hub, origin, Hold::Mouse(a.str("button").into())),
+        "mouse.move" => os::mouse_to(px(a, "x"), px(a, "y")),
+        "mouse.nudge" => match (a.str("dir"), px(a, "px")) {
+            ("left", n) => os::mouse_by(-n, 0),
+            ("up", n) => os::mouse_by(0, -n),
+            ("down", n) => os::mouse_by(0, n),
+            (_, n) => os::mouse_by(n, 0),
+        },
+        "mouse.click_at" => {
+            let old = os::mouse_pos().ok().filter(|_| a.bool("back"));
+            os::mouse_to(px(a, "x"), px(a, "y"))?;
+            pause(40);
+            os::mouse_click(a.str("button"))?;
+            pause(40);
+            old.map_or(Ok(()), |(x, y)| os::mouse_to(x, y))
+        }
+        "mouse.drag" => {
+            let (x, y, x2, y2, b) = (px(a, "x"), px(a, "y"), px(a, "x2"), px(a, "y2"), a.str("button"));
+            os::mouse_to(x, y)?;
+            pause(40);
+            os::mouse_button(b, true)?;
+            // Small steps, because many programs ignore a drag that jumps.
+            let r = (1..=20).try_for_each(|i| {
+                pause(12);
+                os::mouse_to(x + (x2 - x) * i / 20, y + (y2 - y) * i / 20)
+            });
+            pause(40);
+            os::mouse_button(b, false).and(r)
+        }
         "mouse.scroll" => {
-            let n = a.num("amount", 3.0).clamp(1.0, 30.0) as i32;
+            let n = a.num("amount", 3.0).clamp(1.0, 100.0) as i32;
             match a.str("dir") {
                 "up" => os::mouse_scroll(0, n),
                 "left" => os::mouse_scroll(-n, 0),
@@ -158,6 +237,10 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "vol.down" => os::change_level(false, Change::Add(-step)),
         "vol.set" => os::change_level(false, level),
         "vol.app" => os::change_app(need(a, "app", "an app")?, change(a)),
+        "vol.front" => {
+            let app = os::active_app().ok_or("This desktop doesn't tell which program is in front")?;
+            os::change_app(&app, change(a))
+        }
         "audio.output" => os::set_audio_device(false, need(a, "device", "a device")?),
         "audio.output_next" => next_device(false),
 
@@ -195,15 +278,40 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "obs.studio" => obs(hub, O::ToggleStudio),
         "obs.transition" => obs(hub, O::Request("TriggerStudioModeTransition", json!({}))),
 
-        "info.clock" | "info.date" => Ok(()),
-        "info.cpu" | "info.ram" => os::system("taskmgr"),
+        "info.cpu" | "info.ram" | "info.gpu" | "info.net" | "info.disk" => os::system("taskmgr"),
+        "info.playing" => os::tap("MediaPlayPause"),
+        "info.weather" | "info.http" | "info.command" | "info.ping" => {
+            hub.send(Msg::Stale("info."));
+            Ok(())
+        }
+        "info.dice" => {
+            let n = 1 + random() % a.num("sides", 6.0).clamp(2.0, 1_000_000.0) as usize;
+            hub.update(|s| {
+                s.feeds.insert(crate::feeds::key(a), Live { big: Some(n.to_string()), ..Default::default() });
+            });
+            Ok(())
+        }
+        _ if k.starts_with("info.") => Ok(()),
+
+        "clip.medal" => {
+            // Medal saves a clip on a tap and starts or stops a long recording when the key is held.
+            let ms = if a.str("do") == "record" { 1400 } else { GAME_TAP };
+            os::tap_for(need(a, "keys", "Medal's clip key")?, ms)
+        }
+        "clip.fthr" => match a.str("cmd").trim() {
+            "" => os::tap_for(need(a, "keys", "the clip shortcut you set in FTHR Clips")?, GAME_TAP),
+            c => os::run(c),
+        },
+        "clip.other" => os::tap_for(need(a, "keys", "your clip app's shortcut")?, GAME_TAP),
+        "ps.brush" => brush_drag(a),
+        "ps.opacity" => opacity(a),
+        _ if k.starts_with("ha.") => crate::ha::run(hub, a),
+        _ if k.starts_with("pack.") => os::tap_for(need(a, if a.str("keys").is_empty() { "cmd" } else { "keys" }, "a command")?, GAME_TAP),
 
         "flow.multi" => a.steps().iter().try_for_each(|s| run(hub, s, origin, depth + 1)),
         "flow.random" => {
             let s = a.steps();
-            // The clock is random enough to pick a key press.
-            let n = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as usize / 1000);
-            if s.is_empty() { Err("This key still needs steps".into()) } else { run(hub, &s[n % s.len()], origin, depth + 1) }
+            if s.is_empty() { Err("This key still needs steps".into()) } else { run(hub, &s[random() % s.len()], origin, depth + 1) }
         }
         "flow.delay" => {
             std::thread::sleep(Duration::from_millis(a.num("ms", 500.0).clamp(0.0, 60000.0) as u64));
@@ -215,6 +323,54 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
             None => Err(format!("Unknown action {k}")),
         },
     }
+}
+
+/// The clock is random enough for a key press.
+fn random() -> usize {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as usize / 1000)
+}
+
+fn px(a: &Action, k: &str) -> i32 {
+    a.num(k, 10.0).clamp(-30_000.0, 30_000.0) as i32
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Photoshop changes the brush when you drag with Alt and the right button: sideways the size, up and down the
+/// hardness. Unlike the [ and ] shortcuts this works with every keyboard layout.
+fn brush_drag(a: &Action) -> Res {
+    let n = px(a, "px").clamp(-400, 400) * if a.str("mode") == "down" { -1 } else { 1 };
+    let (x, y) = if a.str("what") == "hardness" { (0, -n) } else { (n, 0) };
+    let old = os::mouse_pos();
+    os::press("AltLeft", true)?;
+    let r = os::mouse_button("right", true).and_then(|()| {
+        pause(15);
+        let r = os::mouse_by(x, y);
+        pause(15);
+        os::mouse_button("right", false).and(r)
+    });
+    os::press("AltLeft", false).and(r)?;
+    old.map_or(Ok(()), |(x, y)| os::mouse_to(x, y))
+}
+
+/// Photoshop sets the opacity when you type a number, but has no shortcut for "more" or "less".
+fn opacity(a: &Action) -> Res {
+    static NOW: std::sync::Mutex<f64> = std::sync::Mutex::new(100.0);
+    let mut now = NOW.lock().unwrap();
+    let v = a.num("value", 10.0);
+    *now = match a.str("mode") {
+        "up" => *now + v,
+        "down" => *now - v,
+        _ => v,
+    }.clamp(1.0, 100.0);
+    let digits = match *now as u32 {
+        100 => "0".into(),
+        n if n % 10 == 0 => (n / 10).to_string(),
+        n => format!("{n:02}"),
+    };
+    digits.chars().try_for_each(|d| os::tap(&format!("Numpad{d}")))
 }
 
 fn http(a: &Action) -> Res {

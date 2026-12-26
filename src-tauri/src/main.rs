@@ -5,7 +5,10 @@ mod config;
 mod device;
 mod discord;
 mod engine;
+mod feeds;
+mod ha;
 mod hub;
+mod macros;
 mod obs;
 mod platform;
 mod protocol;
@@ -53,6 +56,7 @@ fn start(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Value {
     json!({
         "config": *hub.cfg.read().unwrap(),
         "catalog": serde_json::from_str::<Value>(render::CATALOG).unwrap_or_default(),
+        "presets": serde_json::from_str::<Value>(render::PRESETS).unwrap_or_default(),
         "version": update::VERSION,
         "linux": cfg!(target_os = "linux"),
         "needs_setup": platform::needs_setup(),
@@ -63,6 +67,7 @@ fn start(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Value {
             "obs_password": !s.obs_password.is_empty(),
             "discord_client_secret": !s.discord_client_secret.is_empty(),
             "github_token": !s.github_token.is_empty(),
+            "ha_token": !s.ha_token.is_empty(),
         },
         "update": *pending.0.lock().unwrap(),
         "redirect": discord::REDIRECT,
@@ -104,6 +109,7 @@ fn set_secret(hub: Hubs, name: String, value: String) -> Res {
         "obs_password" => s.obs_password = value,
         "discord_client_secret" => s.discord_client_secret = value,
         "github_token" => s.github_token = value,
+        "ha_token" => s.ha_token = value,
         _ => return Err("unknown setting".into()),
     }
     hub.store.save_secrets(&s).map_err(text)?;
@@ -112,6 +118,21 @@ fn set_secret(hub: Hubs, name: String, value: String) -> Res {
         let _ = hub.obs.send(obs::Cmd::Reconnect);
     }
     Ok(())
+}
+
+#[tauri::command]
+fn stop_macros(hub: Hubs) {
+    macros::stop_all(&hub);
+}
+
+#[tauri::command(async)]
+fn mouse_position() -> Res<(i32, i32)> {
+    platform::mouse_pos()
+}
+
+#[tauri::command(async)]
+fn ha_entities(hub: Hubs) -> Res<Vec<ha::Entity>> {
+    ha::entities(&hub)
 }
 
 #[tauri::command]
@@ -299,7 +320,7 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
     let mut p: Profile = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
     p.id = format!("p{}", std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis()));
     let probe = Config { profiles: vec![p.clone()], ..Default::default() };
-    let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text"].iter().any(|k| probe.uses(k));
+    let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text", "macro.run", "info.command", "clip.fthr", "ha."].iter().any(|k| probe.uses(k));
     Ok(json!({"profile": p, "risky": risky}))
 }
 
@@ -356,6 +377,7 @@ fn show_window(app: &AppHandle) {
 }
 
 fn goodbye(hub: &Shared) {
+    macros::stop_all(hub);
     let (tx, rx) = channel();
     hub.send(Msg::Quit(tx));
     let _ = rx.recv_timeout(Duration::from_secs(2));
@@ -453,7 +475,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Pending::default())
         .invoke_handler(tauri::generate_handler![
-            start, save_config, set_secret, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
+            start, save_config, set_secret, stop_macros, mouse_position, ha_entities, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
             use_favicon, import_picture, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update

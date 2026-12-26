@@ -31,6 +31,8 @@ pub fn icons_json() -> String {
     s
 }
 
+/// Ready-made knob functions and profiles.
+pub static PRESETS: &str = include_str!("../../shared/presets.json");
 pub static CATALOG: &str = include_str!("../../shared/actions.json");
 
 #[derive(Deserialize)]
@@ -40,6 +42,7 @@ pub struct Category {
 #[derive(Deserialize)]
 pub struct Kind {
     pub kind: String,
+    pub name: String,
     pub icon: String,
     #[serde(default)]
     pub icon_on: String,
@@ -56,6 +59,8 @@ fn full_name(icon: &str) -> String {
 /// What the current state of the PC adds to a key.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Live {
+    /// Small symbol above the large text.
+    pub icon: Option<String>,
     pub on: bool,
     /// Large text in place of the icon, e.g. the time.
     pub big: Option<String>,
@@ -190,8 +195,24 @@ impl Renderer {
         let area_y = if t.title_pos == "top" { title_h as i64 } else { 0 };
 
         if let Some(big) = &live.big {
+            let small = live.icon.as_ref().and_then(|n| self.icon(n, area_h.clamp(20, 90) as u32 * 2 / 5, tint));
+            let (area_y, area_h) = match &small {
+                Some(ic) => {
+                    let at = area_y + (area_h * 6 / 100).max(2);
+                    imageops::overlay(&mut img, &**ic, (w as i64 - ic.width() as i64) / 2, at);
+                    let used = at - area_y + ic.height() as i64;
+                    (area_y + used, area_h - used)
+                }
+                None => (area_y, area_h),
+            };
             let lines: Vec<&str> = big.lines().collect();
-            let max = if lines.len() > 1 { 30.0 } else { 40.0 };
+            let max: f32 = match lines.len() {
+                0 | 1 if small.is_some() => 32.0,
+                0 | 1 => 40.0,
+                2 => 30.0,
+                _ => 24.0,
+            };
+            let max = max.min(area_h as f32 / lines.len().max(1) as f32 / 1.12);
             let size = lines.iter().map(|l| fit(l, w as f32 - 12.0, max)).fold(max, f32::min);
             let lh = size * 1.12;
             let mut y = area_y as f32 + (area_h as f32 - lh * lines.len() as f32) / 2.0;
@@ -437,7 +458,7 @@ mod tests {
         let r = renderer("size");
         let t = Tile { title: "A long title here".into(), press: act("mic.mute", serde_json::json!({})), ..Default::default() };
         for i in 0..protocol::TILES {
-            let img = r.tile(i, Some(&t), "", &Live { on: true, bar: Some(0.5), big: None });
+            let img = r.tile(i, Some(&t), "", &Live { on: true, bar: Some(0.5), ..Default::default() });
             assert_eq!(img.dimensions(), protocol::tile_size(i));
             let j = encode(&img, 9000);
             assert!(j.len() <= 9000 && image::load_from_memory(&j).is_ok());

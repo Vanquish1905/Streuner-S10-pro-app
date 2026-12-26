@@ -1,5 +1,5 @@
 use super::*;
-use evdev::{uinput::VirtualDevice, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode as Rel};
+use evdev::{uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, UinputAbsSetup, AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode as Rel};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -124,6 +124,9 @@ pub fn running() -> HashSet<String> {
 
 fn key(code: &str) -> Option<KeyCode> {
     use KeyCode as K;
+    if let Some(n) = code.strip_prefix("Raw").and_then(|n| n.parse().ok()) {
+        return Some(K::new(n));
+    }
     if let Some(l) = code.strip_prefix("Key").filter(|l| l.len() == 1) {
         return format!("KEY_{l}").parse().ok();
     }
@@ -169,7 +172,7 @@ static UINPUT: Mutex<Option<VirtualDevice>> = Mutex::new(None);
 
 fn create_uinput() -> std::io::Result<VirtualDevice> {
     let keys: AttributeSet<KeyCode> = (1..248).map(KeyCode::new)
-        .chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE]).collect();
+        .chain([KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE, KeyCode::BTN_SIDE, KeyCode::BTN_EXTRA]).collect();
     let rel: AttributeSet<Rel> = [Rel::REL_X, Rel::REL_Y, Rel::REL_WHEEL, Rel::REL_HWHEEL].into_iter().collect();
     VirtualDevice::builder()?.name("S10 Studio keyboard").with_keys(&keys)?.with_relative_axes(&rel)?.build()
 }
@@ -203,11 +206,15 @@ fn xtest(events: &[InputEvent]) -> Res {
     for e in events {
         let fake = |t, d| c.xtest_fake_input(t, d, 0, root, 0, 0, 0).map(|_| ()).map_err(|e| e.to_string());
         if e.event_type() == EventType::KEY {
-            let mouse = [(KeyCode::BTN_LEFT, 1), (KeyCode::BTN_MIDDLE, 2), (KeyCode::BTN_RIGHT, 3)];
+            let mouse = [(KeyCode::BTN_LEFT, 1), (KeyCode::BTN_MIDDLE, 2), (KeyCode::BTN_RIGHT, 3), (KeyCode::BTN_SIDE, 8),
+                         (KeyCode::BTN_EXTRA, 9)];
             match mouse.iter().find(|m| m.0.code() == e.code()) {
                 Some((_, b)) => fake(if e.value() == 1 { 4 } else { 5 }, *b)?,
                 None => fake(if e.value() == 1 { 2 } else { 3 }, (e.code() + 8) as u8)?,
             }
+        } else if [Rel::REL_X.0, Rel::REL_Y.0].contains(&e.code()) && e.event_type() == EventType::RELATIVE {
+            let (x, y) = if e.code() == Rel::REL_X.0 { (e.value(), 0) } else { (0, e.value()) };
+            c.xtest_fake_input(6, 1, 0, x11rb::NONE, x as i16, y as i16, 0).map_err(|e| e.to_string())?;
         } else if e.event_type() == EventType::RELATIVE {
             let b = match (e.code() == Rel::REL_WHEEL.0, e.value() > 0) {
                 (true, true) => 4, (true, false) => 5, (false, false) => 6, (false, true) => 7,
@@ -223,7 +230,7 @@ fn xtest(events: &[InputEvent]) -> Res {
 
 pub fn press(shortcut: &str, down: bool) -> Res {
     let mut keys = Vec::new();
-    for c in codes(shortcut) {
+    for c in &resolve(shortcut) {
         keys.push(key(c).ok_or_else(|| format!("unknown key {c}"))?);
     }
     if keys.is_empty() {
@@ -236,20 +243,85 @@ pub fn press(shortcut: &str, down: bool) -> Res {
     keys.iter().try_for_each(|k| emit(&[InputEvent::new(EventType::KEY.0, k.code(), down as i32)]))
 }
 
-pub fn mouse_click(button: &str) -> Res {
-    let (b, n) = match button {
-        "right" => (KeyCode::BTN_RIGHT, 1),
-        "middle" => (KeyCode::BTN_MIDDLE, 1),
-        "double" => (KeyCode::BTN_LEFT, 2),
-        _ => (KeyCode::BTN_LEFT, 1),
+pub fn mouse_button(button: &str, down: bool) -> Res {
+    let b = match button {
+        "right" => KeyCode::BTN_RIGHT,
+        "middle" => KeyCode::BTN_MIDDLE,
+        "back" => KeyCode::BTN_SIDE,
+        "forward" => KeyCode::BTN_EXTRA,
+        _ => KeyCode::BTN_LEFT,
     };
-    for _ in 0..n {
-        for v in [1, 0] {
-            emit(&[InputEvent::new(EventType::KEY.0, b.code(), v)])?;
-            std::thread::sleep(Duration::from_millis(20));
+    emit(&[InputEvent::new(EventType::KEY.0, b.code(), down as i32)])
+}
+
+/// Moves the pointer by some pixels.
+pub fn mouse_by(x: i32, y: i32) -> Res {
+    let e = |axis: Rel, v| InputEvent::new(EventType::RELATIVE.0, axis.0, v);
+    let v: Vec<_> = [(x != 0).then(|| e(Rel::REL_X, x)), (y != 0).then(|| e(Rel::REL_Y, y))].into_iter().flatten().collect();
+    if v.is_empty() { Ok(()) } else { emit(&v) }
+}
+
+fn x_root() -> Res<(x11rb::rust_connection::RustConnection, u32, (u16, u16))> {
+    use x11rb::connection::Connection;
+    let (c, n) = x11rb::connect(None).map_err(|_| "The mouse position is not available on this desktop")?;
+    let s = &c.setup().roots[n];
+    let (root, size) = (s.root, (s.width_in_pixels, s.height_in_pixels));
+    Ok((c, root, size))
+}
+
+pub fn mouse_pos() -> Res<(i32, i32)> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    let (c, root, _) = x_root()?;
+    let p = c.query_pointer(root).map_err(|e| e.to_string())?.reply().map_err(|e| e.to_string())?;
+    Ok((p.root_x as i32, p.root_y as i32))
+}
+
+pub fn mouse_to(x: i32, y: i32) -> Res {
+    use x11rb::{protocol::xproto::ConnectionExt, wrapper::ConnectionExt as _};
+    let (c, root, (w, h)) = x_root()?;
+    if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") {
+        return pointer_to(x, y, w as i32, h as i32);
+    }
+    c.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, x as i16, y as i16).map_err(|e| e.to_string())?;
+    c.sync().map_err(|e| e.to_string())
+}
+
+/// Wayland has no way to set the position, but it accepts a tablet that points at it.
+fn pointer_to(x: i32, y: i32, w: i32, h: i32) -> Res {
+    static TABLET: Mutex<Option<VirtualDevice>> = Mutex::new(None);
+    let mut t = TABLET.lock().unwrap();
+    if t.is_none() {
+        let axis = |a| UinputAbsSetup::new(a, AbsInfo::new(0, 0, 65535, 0, 0, 1));
+        let keys: AttributeSet<KeyCode> = [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT].into_iter().collect();
+        let make = || VirtualDevice::builder()?.name("S10 Studio pointer").with_keys(&keys)?
+            .with_absolute_axis(&axis(AbsoluteAxisCode::ABS_X))?.with_absolute_axis(&axis(AbsoluteAxisCode::ABS_Y))?.build();
+        *t = Some(make().map_err(|_| "Keyboard access is not set up. Open Settings and click \"Set up access\".")?);
+        std::thread::sleep(Duration::from_millis(400)); // desktops need a moment to notice it
+    }
+    let e = |axis: AbsoluteAxisCode, v: i32, max: i32| {
+        InputEvent::new(EventType::ABSOLUTE.0, axis.0, (v.clamp(0, max) as i64 * 65535 / max.max(1) as i64) as i32)
+    };
+    t.as_mut().unwrap().emit(&[e(AbsoluteAxisCode::ABS_X, x, w), e(AbsoluteAxisCode::ABS_Y, y, h)]).map_err(|e| e.to_string())
+}
+
+/// The keys that type a character on the current keyboard layout.
+pub fn char_keys(ch: char) -> Option<Vec<String>> {
+    use x11rb::{connection::Connection, protocol::xproto::ConnectionExt};
+    let (c, _, _) = x_root().ok()?;
+    let (min, max) = (c.setup().min_keycode, c.setup().max_keycode);
+    let m = c.get_keyboard_mapping(min, max - min + 1).ok()?.reply().ok()?;
+    let per = m.keysyms_per_keycode as usize;
+    // Columns: normal, Shift, then twice the second layout, then AltGr.
+    for (col, modifier) in [(0, ""), (1, "ShiftLeft"), (4, "AltRight")] {
+        if col >= per {
+            break;
+        }
+        if let Some(i) = m.keysyms.chunks(per).position(|k| k[col] == ch as u32) {
+            let code = format!("Raw{}", min as usize + i - 8);
+            return Some([modifier.to_string(), code].into_iter().filter(|s| !s.is_empty()).collect());
         }
     }
-    Ok(())
+    None
 }
 
 pub fn mouse_scroll(x: i32, y: i32) -> Res {
@@ -676,6 +748,82 @@ pub fn memory() -> f32 {
         .and_then(|l| l.split_whitespace().nth(1)?.parse::<f32>().ok()).unwrap_or(0.0);
     let total = get("MemTotal:");
     if total > 0.0 { 1.0 - get("MemAvailable:") / total } else { 0.0 }
+}
+
+/// Bytes received and sent since boot, without virtual adapters.
+pub fn net_bytes() -> (u64, u64) {
+    let s = fs::read_to_string("/proc/net/dev").unwrap_or_default();
+    let mut sum = (0, 0);
+    for l in s.lines().skip(2) {
+        let Some((name, v)) = l.split_once(':') else { continue };
+        let name = name.trim();
+        if ["lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg", "tailscale"].iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let n: Vec<u64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        sum.0 += n.first().unwrap_or(&0);
+        sum.1 += n.get(8).unwrap_or(&0);
+    }
+    sum
+}
+
+/// (free, total) bytes of the drive that holds `path`.
+pub fn disk(path: &str) -> Option<(u64, u64)> {
+    let p = std::ffi::CString::new(if path.is_empty() { "/" } else { path }).ok()?;
+    // SAFETY: statvfs only writes into the struct it is given.
+    unsafe {
+        let mut s: libc::statvfs = std::mem::zeroed();
+        (libc::statvfs(p.as_ptr(), &mut s) == 0).then(|| (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64))
+    }
+}
+
+/// Charge (0.0 ..= 1.0) and whether it is charging.
+pub fn battery() -> Option<(f32, bool)> {
+    let dir = fs::read_dir("/sys/class/power_supply").ok()?.flatten().map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("BAT")))?;
+    let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
+    let pct: f32 = read("capacity")?.trim().parse().ok()?;
+    Some((pct / 100.0, matches!(read("status").unwrap_or_default().trim(), "Charging" | "Full" | "Not charging")))
+}
+
+/// Load of an AMD graphics card (NVIDIA is asked through its own tool).
+pub fn gpu_load() -> Option<f32> {
+    fs::read_dir("/sys/class/drm").ok()?.flatten()
+        .find_map(|e| fs::read_to_string(e.path().join("device/gpu_busy_percent")).ok()?.trim().parse::<f32>().ok())
+        .map(|v| v / 100.0)
+}
+
+pub fn uptime() -> u64 {
+    fs::read_to_string("/proc/uptime").ok()
+        .and_then(|s| s.split('.').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// Runs a command and returns what it prints.
+pub fn capture(cmd: &str) -> Res<String> {
+    output("sh", &["-c", cmd])
+}
+
+/// Title and artist of what is playing, through the desktop's media interface.
+pub fn playing() -> Option<(String, String)> {
+    use zbus::{blocking::{fdo::DBusProxy, Connection, Proxy}, zvariant::{Array, OwnedValue}};
+    static C: Mutex<Option<Connection>> = Mutex::new(None);
+    let c = {
+        let mut c = C.lock().unwrap();
+        if c.is_none() {
+            *c = Connection::session().ok();
+        }
+        c.clone()?
+    };
+    let names = DBusProxy::new(&c).ok()?.list_names().ok()?;
+    let players: Vec<_> = names.iter().filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+        .filter_map(|n| Proxy::new(&c, n.to_string(), "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player").ok()).collect();
+    let state = |p: &Proxy| p.get_property::<String>("PlaybackStatus").unwrap_or_default();
+    let p = players.iter().find(|p| state(p) == "Playing").or_else(|| players.iter().find(|p| state(p) == "Paused"))?;
+    let m: HashMap<String, OwnedValue> = p.get_property("Metadata").ok()?;
+    let title = m.get("xesam:title").and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default();
+    let artist = m.get("xesam:artist").and_then(|v| v.downcast_ref::<Array>().ok())
+        .and_then(|a| a.iter().next().and_then(|v| v.downcast_ref::<String>().ok())).unwrap_or_default();
+    (!title.is_empty()).then_some((title, artist))
 }
 
 // ---------------------------------------------------------------- one-time device permissions

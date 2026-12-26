@@ -3,15 +3,17 @@ use std::{collections::HashSet, os::windows::process::CommandExt, path::Path, pr
 use windows::{
     core::{Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, FILETIME, PROPERTYKEY},
+        Foundation::{CloseHandle, FILETIME, POINT, PROPERTYKEY},
         Graphics::Gdi::*,
+        NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2},
+        Storage::FileSystem::GetDiskFreeSpaceExW,
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         System::{
             Com::{StructuredStorage::PropVariantToStringAlloc, *},
-            Power::SetSuspendState,
+            Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS},
             RemoteDesktop::*,
             Shutdown::LockWorkStation,
-            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+            SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::*,
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
@@ -102,6 +104,9 @@ fn key(code: &str) -> Option<(u16, bool)> {
         0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, 0x10, 0x13,
         0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c,
     ];
+    if let Some(n) = code.strip_prefix("Raw").and_then(|n| n.parse().ok()) {
+        return Some((n, false));
+    }
     if let Some(l) = code.strip_prefix("Key").filter(|l| l.len() == 1) {
         return LETTERS.get((l.as_bytes()[0]).wrapping_sub(b'A') as usize).map(|s| (*s, false));
     }
@@ -168,7 +173,8 @@ fn key_input(scan: u16, vk: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 
 pub fn press(shortcut: &str, down: bool) -> Res {
     let mut keys = Vec::new();
-    for c in codes(shortcut) {
+    for c in &resolve(shortcut) {
+        let c = c.as_str();
         let (scan, ext) = key(c).ok_or_else(|| format!("unknown key {c}"))?;
         let up = if down { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
         // Media keys and Pause have no reliable scan code, Windows knows them by virtual key.
@@ -213,16 +219,54 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, data: i32) -> INPUT {
     }
 }
 
-pub fn mouse_click(button: &str) -> Res {
-    let (d, u) = match button {
-        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+pub fn mouse_button(button: &str, down: bool) -> Res {
+    let (d, u, data) = match button {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+        "back" => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 1),
+        "forward" => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, 2),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
     };
-    for _ in 0..if button == "double" { 2 } else { 1 } {
-        send(&[mouse(d, 0), mouse(u, 0)])?;
+    send(&[mouse(if down { d } else { u }, data)])
+}
+
+/// Moves the pointer by some pixels. Games see this like a real mouse.
+pub fn mouse_by(x: i32, y: i32) -> Res {
+    let mut m = mouse(MOUSEEVENTF_MOVE, 0);
+    m.Anonymous.mi.dx = x;
+    m.Anonymous.mi.dy = y;
+    send(&[m])
+}
+
+pub fn mouse_pos() -> Res<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.map_err(err)?;
+    Ok((p.x, p.y))
+}
+
+pub fn mouse_to(x: i32, y: i32) -> Res {
+    unsafe { SetCursorPos(x, y) }.map_err(err)
+}
+
+/// The keys that type a character on the current keyboard layout.
+pub fn char_keys(c: char) -> Option<Vec<String>> {
+    unsafe {
+        let layout = GetKeyboardLayout(GetWindowThreadProcessId(GetForegroundWindow(), None));
+        let v = VkKeyScanExW(u16::try_from(c as u32).ok()?, layout);
+        if v == -1 {
+            return None;
+        }
+        let scan = MapVirtualKeyExW((v & 0xff) as u32, MAPVK_VK_TO_VSC, Some(layout));
+        let state = v >> 8;
+        // AltGr is reported as Ctrl + Alt.
+        let mods: &[&str] = match state & 7 {
+            0 => &[],
+            1 => &["ShiftLeft"],
+            6 => &["AltRight"],
+            _ => return None,
+        };
+        (scan != 0).then(|| mods.iter().map(|m| m.to_string()).chain([format!("Raw{scan}")]).collect())
     }
-    Ok(())
 }
 
 pub fn mouse_scroll(x: i32, y: i32) -> Res {
@@ -534,6 +578,70 @@ pub fn memory() -> f32 {
         let _ = GlobalMemoryStatusEx(&mut m);
     }
     m.dwMemoryLoad as f32 / 100.0
+}
+
+/// Bytes received and sent since boot, without virtual adapters.
+pub fn net_bytes() -> (u64, u64) {
+    let mut sum = (0, 0);
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() || t.is_null() {
+            return sum;
+        }
+        for r in std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize) {
+            // Bit 0: real hardware, bit 1: a filter on top of another adapter.
+            if r.InterfaceAndOperStatusFlags._bitfield & 3 == 1 {
+                sum.0 += r.InOctets;
+                sum.1 += r.OutOctets;
+            }
+        }
+        FreeMibTable(t as _);
+    }
+    sum
+}
+
+/// (free, total) bytes of the drive that holds `path`.
+pub fn disk(path: &str) -> Option<(u64, u64)> {
+    let p = HSTRING::from(if path.is_empty() { "C:\\" } else { path });
+    let (mut free, mut total) = (0, 0);
+    unsafe { GetDiskFreeSpaceExW(&p, Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((free, total))
+}
+
+/// Charge (0.0 ..= 1.0) and whether it is charging.
+pub fn battery() -> Option<(f32, bool)> {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
+    (s.BatteryLifePercent <= 100 && s.BatteryFlag != 128).then_some((s.BatteryLifePercent as f32 / 100.0, s.ACLineStatus == 1))
+}
+
+/// Only NVIDIA cards tell their load in a simple way, and those are asked through their own tool.
+pub fn gpu_load() -> Option<f32> {
+    None
+}
+
+pub fn uptime() -> u64 {
+    unsafe { GetTickCount64() / 1000 }
+}
+
+/// Runs a command and returns what it prints.
+pub fn capture(cmd: &str) -> Res<String> {
+    let o = Command::new("cmd").arg("/C").raw_arg(cmd).creation_flags(NO_WINDOW).output().map_err(|e| e.to_string())?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).trim().into())
+    } else {
+        Err(format!("The command failed: {}", String::from_utf8_lossy(&o.stderr).trim()))
+    }
+}
+
+/// Title and artist of what is playing, through the system's media controls.
+pub fn playing() -> Option<(String, String)> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
+    com();
+    let s = Manager::RequestAsync().ok()?.get().ok()?.GetCurrentSession().ok()?;
+    let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
+    let title = p.Title().ok()?.to_string();
+    (!title.is_empty()).then(|| (title, p.Artist().map(|a| a.to_string()).unwrap_or_default()))
 }
 
 pub fn needs_setup() -> bool {

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { S, clear, copy, dialFor, kindOf, newAction, newTile, page, paste, setTile, tileAt, type Action, type Dial, type Tile } from '../state.svelte';
+  import { untrack } from 'svelte';
+  import { S, clear, copy, clone, dress, kindOf, newAction, newTile, page, paste, presetDial, setTile, tileAt, type Action, type Dial, type Tile } from '../state.svelte';
   import ActionEditor from './ActionEditor.svelte';
   import ActionPicker from './ActionPicker.svelte';
   import Icon from './Icon.svelte';
@@ -14,14 +15,37 @@
 
   const name = $derived(!S.sel ? '' : S.sel.type === 'key' ? `Key ${S.sel.i + 1}` : S.sel.type === 'strip' ? `Touch strip ${S.sel.i + 1}` : `Knob ${S.sel.i + 1}`);
   const none = { kind: '' };
-  const PRESETS: [string, string, string][] = [
-    ['Volume', 'volume-2', 'vol.up'], ['Mic level', 'mic', 'mic.up'], ['App volume', 'sliders-vertical', 'vol.app'], ['Discord sound', 'brand:discord', 'discord.output'],
-    ['Tracks', 'skip-forward', 'media.play'], ['Scroll', 'mouse', 'mouse.scroll'], ['Pages', 'sticky-note', 'page.next'], ['Brightness', 'sun', 'deck.brightness'],
-  ];
-  const ROWS: [keyof Dial, string, string][] = [['left', 'Turn left', 'rotate-ccw'], ['right', 'Turn right', 'rotate-cw'], ['press', 'Press', 'circle-dot']];
+  type Slot = 'left' | 'right' | 'press' | 'hold' | 'push_left' | 'push_right';
+  const ROWS: [Slot, string, string][] = [['left', 'Turn left', 'rotate-ccw'], ['right', 'Turn right', 'rotate-cw'], ['press', 'Press', 'circle-dot']];
+  const EXTRA: [Slot, string, string][] = [['push_left', 'Hold down and turn left', 'rotate-ccw'], ['push_right', 'Hold down and turn right', 'rotate-cw'], ['hold', 'Hold down for half a second', 'timer']];
+  let group = $state('Sound');
+  const groups = $derived([...new Set(S.presets.knobs.map((k) => k.group))]);
+  const ready = $derived(S.presets.knobs.filter((k) => k.group === group));
+  // Starts with the kind of setup the knob already has.
+  $effect(() => {
+    const s = S.sel;
+    if (s?.type === 'dial') group = untrack(() => S.presets.knobs.find((k) => k.right.kind === page().dials[s.i].right.kind)?.group ?? 'Sound');
+  });
+  /** A device or app chosen for one direction is also meant for the others. */
+  function setSlot(d: Dial, k: Slot, a: Action) {
+    const old = d[k];
+    d[k] = a;
+    if (old?.kind !== a.kind) return;
+    for (const f of ['entity', 'app'])
+      if (a.p?.[f] !== old.p?.[f])
+        for (const [o] of [...ROWS, ...EXTRA])
+          if (o !== k && kindOf(d[o])?.fields.some((x) => x.k === f) && (d[o]!.p?.[f] || '') === (old.p?.[f] || '')) d[o]!.p = { ...d[o]!.p, [f]: a.p?.[f] };
+  }
+  /** Adds a function; the first time, pressing the knob goes through them. */
+  function addTurn(d: Dial) {
+    (d.more ??= []).push({ name: `Function ${d.more.length + 2}`, left: { kind: '' }, right: { kind: '' } });
+    if (d.more.length === 1 && d.press.kind !== 'deck.knob') d.press = newAction('deck.knob');
+  }
   function setAction(t: Tile, which: 'press' | 'hold', a: Action) {
     if (which === 'press' && a.kind !== t.press.kind && t.icon_auto) Object.assign(t, { icon: '', icon_auto: false });
+    const old = t[which];
     t[which] = a;
+    if (which === 'press' && t.press.kind.startsWith('pack.')) dress(t, old);
   }
   const preview = $derived(S.sel?.type === 'key' ? S.tiles[S.sel.i] : S.sel?.type === 'strip' ? S.tiles[10 + S.sel.i] : '');
 </script>
@@ -30,6 +54,14 @@
   <button class="pick" onclick={() => (picking = { set, none })}>
     <Icon name={kindOf(a)?.icon ?? 'plus'} size={17} /><span class="grow">{kindOf(a)?.name ?? 'Choose an action'}</span><span class="dim small">Change</span>
   </button>
+{/snippet}
+
+{#snippet slot(d: Dial, [k, label, ic]: [Slot, string, string])}
+  <section>
+    <h3 class="row"><Icon name={ic} size={15} /> {label}</h3>
+    {@render pickButton(d[k] ?? none, (a) => (d[k] = a), true)}
+    <ActionEditor action={d[k] ?? none} onset={(a) => setSlot(d, k, a)} />
+  </section>
 {/snippet}
 
 <aside>
@@ -48,18 +80,42 @@
     </header>
     <div class="scroll body">
       {#if dial}
-        <h3>Quick setup</h3>
-        <div class="presets">{#each PRESETS as [n, ic, k]}<button onclick={() => (page().dials[S.sel!.i] = dialFor(k))}><Icon name={ic} size={16} />{n}</button>{/each}</div>
-        {#each ROWS as [k, label, ic]}
-          <section>
-            <h3 class="row"><Icon name={ic} size={15} /> {label}</h3>
-            {@render pickButton(dial[k], (a) => (dial[k] = a), true)}
-            <ActionEditor action={dial[k]} onset={(a) => (dial[k] = a)} />
-          </section>
-        {/each}
+        <div class="row"><h3 class="grow">Quick setup</h3><select class="small group" aria-label="Kind of setup" bind:value={group}>{#each groups as g}<option>{g}</option>{/each}</select></div>
+        <div class="presets">{#each ready as k (k.name)}<button title={k.name} onclick={() => (page().dials[S.sel!.i] = presetDial(k))}><Icon name={k.icon} size={16} /><span>{k.name}</span></button>{/each}</div>
+        {#each ROWS as r}{@render slot(dial, r)}{/each}
+        <details open={!!(dial.push_left?.kind || dial.push_right?.kind || dial.hold?.kind)}>
+          <summary>Hold down, and hold and turn</summary>
+          <div class="col">{#each EXTRA as r}{@render slot(dial, r)}{/each}</div>
+        </details>
+        <details open={!!dial.more?.length}>
+          <summary>More functions</summary>
+          <div class="col">
+            <p class="dim small">One knob can do several things. Press it to go to the next one, or put "Switch knob function" on a key.</p>
+            {#each dial.more ?? [] as m, i}
+              <div class="more">
+                <div class="row"><input aria-label="Name" bind:value={m.name} /><button class="icon ghost danger" title="Remove" aria-label="Remove" onclick={() => dial.more!.splice(i, 1)}><Icon name="trash" size={15} /></button></div>
+                <select class="small" aria-label="Quick setup" value="" onchange={(e) => { const k = S.presets.knobs.find((x) => x.name === e.currentTarget.value); if (k) Object.assign(m, clone({ name: k.name, left: k.left, right: k.right })); e.currentTarget.value = ''; }}>
+                  <option value="">Quick setup…</option>{#each groups as g}<optgroup label={g}>{#each S.presets.knobs.filter((x) => x.group === g) as k}<option>{k.name}</option>{/each}</optgroup>{/each}</select>
+                {#each [['left', 'rotate-ccw'], ['right', 'rotate-cw']] as const as [k, ic]}
+                  <div class="row"><Icon name={ic} size={15} />{@render pickButton(m[k], (a) => (m[k] = a), true)}</div>
+                  <ActionEditor action={m[k]} onset={(a) => (m[k] = a)} />
+                {/each}
+              </div>
+            {/each}
+            <button onclick={() => addTurn(dial)}><Icon name="plus" size={15} /> Add a function</button>
+          </div>
+        </details>
+        <details>
+          <summary>Speed and name</summary>
+          <div class="col">
+            <label class="field"><span>Every click of the knob counts {Math.max(1, dial.speed)}×</span><input type="range" min="1" max="20" value={Math.max(1, dial.speed)} oninput={(e) => (dial.speed = +e.currentTarget.value)} /></label>
+            <label class="row"><input type="checkbox" bind:checked={dial.accel} /> Go faster when I turn quickly</label>
+            <label class="field"><span>Name on the display while turning</span><input placeholder={kindOf(dial.right)?.name ?? ''} bind:value={dial.name} /></label>
+          </div>
+        </details>
       {:else if !tile}
         <p class="dim">This field is empty. Drag an action here from the left, or choose one now.</p>
-        <button class="main" onclick={() => (picking = { set: (a) => setTile(S.sel!, { ...newTile(), press: a }), none: false })}><Icon name="plus" size={16} /> Choose an action</button>
+        <button class="main" onclick={() => (picking = { set: (a) => { const t = { ...newTile(), press: a }; dress(t); setTile(S.sel!, t); }, none: false })}><Icon name="plus" size={16} /> Choose an action</button>
       {:else}
         <div class="look">
           <button class="shot" class:wide={S.sel.type === 'strip'} title="Change icon" aria-label="Change icon" onclick={() => (iconFor = 'icon')}><img src={preview} alt="" /></button>
@@ -117,6 +173,9 @@
   .tabs .on { background: var(--card); font-weight: 600; }
   .presets { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   .presets button { justify-content: flex-start; padding: 7px 9px; }
+  .presets span { text-align: left; line-height: 1.25; }
+  .group { width: 140px; }
+  .more { background: var(--bg); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
   section { display: flex; flex-direction: column; gap: 10px; border-top: 1px solid var(--line); padding-top: 14px; }
   summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
   details { border-top: 1px solid var(--line); padding-top: 10px; }
