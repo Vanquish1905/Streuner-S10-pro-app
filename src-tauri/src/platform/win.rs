@@ -98,6 +98,14 @@ pub fn active_app() -> Option<String> {
 
 // ---------------------------------------------------------------- keyboard & mouse
 
+/// Keys of Japanese and Brazilian keyboards, for when F13 to F24 are used up.
+const OWN: [u16; 8] = [0x73, 0x78, 0x79, 0x70, 0x7b, 0x7e, 0x77, 0x7d];
+
+/// The number games know a key by.
+pub fn scan_code(code: &str) -> Option<u16> {
+    key(code).map(|(s, ext)| s | if ext { 0x100 } else { 0 })
+}
+
 /// Scan code and whether it is an "extended" key. Physical, so it fits every keyboard layout.
 fn key(code: &str) -> Option<(u16, bool)> {
     const LETTERS: [u16; 26] = [
@@ -106,6 +114,9 @@ fn key(code: &str) -> Option<(u16, bool)> {
     ];
     if let Some(n) = code.strip_prefix("Raw").and_then(|n| n.parse().ok()) {
         return Some((n, false));
+    }
+    if let Some(n) = code.strip_prefix("Own").and_then(|n| n.parse::<usize>().ok()) {
+        return OWN.get(n.wrapping_sub(1)).map(|s| (*s, false));
     }
     if let Some(l) = code.strip_prefix("Key").filter(|l| l.len() == 1) {
         return LETTERS.get((l.as_bytes()[0]).wrapping_sub(b'A') as usize).map(|s| (*s, false));

@@ -206,6 +206,7 @@ mod tests {
             .chain((0..=9).map(|d| format!("Digit{d}")))
             .chain((0..=9).map(|d| format!("Numpad{d}")))
             .chain((1..=24).map(|d| format!("F{d}")))
+            .chain((1..=8).map(|d| format!("Own{d}")))
             .chain("Escape Tab CapsLock Space Enter Backspace Delete Insert Home End PageUp PageDown ArrowUp ArrowDown \
                     ArrowLeft ArrowRight ShiftLeft ShiftRight ControlLeft ControlRight AltLeft AltRight MetaLeft \
                     MetaRight ContextMenu PrintScreen ScrollLock Pause NumLock NumpadAdd NumpadSubtract \

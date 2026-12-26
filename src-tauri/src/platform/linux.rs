@@ -122,6 +122,14 @@ pub fn running() -> HashSet<String> {
 
 // ---------------------------------------------------------------- keyboard & mouse
 
+/// Keys of Japanese, Korean and Brazilian keyboards, for when F13 to F24 are used up.
+const OWN: [u16; 8] = [89, 90, 92, 93, 94, 95, 122, 124];
+
+/// The number games know a key by.
+pub fn scan_code(code: &str) -> Option<u16> {
+    key(code).map(|k| k.code() + 8)
+}
+
 fn key(code: &str) -> Option<KeyCode> {
     use KeyCode as K;
     if let Some(n) = code.strip_prefix("Raw").and_then(|n| n.parse().ok()) {
@@ -135,6 +143,9 @@ fn key(code: &str) -> Option<KeyCode> {
     }
     if let Some(d) = code.strip_prefix("Numpad").filter(|d| d.len() == 1) {
         return format!("KEY_KP{d}").parse().ok();
+    }
+    if let Some(n) = code.strip_prefix("Own").and_then(|n| n.parse::<usize>().ok()) {
+        return OWN.get(n.wrapping_sub(1)).map(|n| K::new(*n));
     }
     if code.starts_with('F') && code[1..].parse::<u8>().is_ok() {
         return format!("KEY_{code}").parse().ok();

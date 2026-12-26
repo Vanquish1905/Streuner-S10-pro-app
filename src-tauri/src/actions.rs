@@ -19,7 +19,7 @@ pub fn is_momentary(a: &Action) -> bool {
     match a.kind.as_str() {
         "mic.ptt" | "mic.ptm" | "discord.ptt" | "discord.ptm" => true,
         "key.hotkey" => a.bool("hold"),
-        "game.key" => a.str("mode") == "follow",
+        "game.key" | "game.own" => a.str("mode") == "follow",
         "macro.run" | "key.repeat" => a.str("repeat") == "held",
         k => k.starts_with("pack.") && a.bool("follow"),
     }
@@ -27,16 +27,19 @@ pub fn is_momentary(a: &Action) -> bool {
 
 /// Shortcuts of a program ("pack."): the chosen command, or the user's own keys for it.
 fn keys(a: &Action) -> &str {
+    if a.kind == "game.own" {
+        return a.str("key");
+    }
     if a.kind.starts_with("pack.") && a.str("keys").is_empty() { a.str("cmd") } else { a.str("keys") }
 }
 
 /// Long enough for games, which look at the keyboard only once per picture.
-const GAME_TAP: u64 = 55;
+pub const GAME_TAP: u64 = 55;
 
 /// Handled by the engine because they change what the deck shows.
 fn is_deck(kind: &str) -> bool {
     ["page.", "folder.enter", "folder.back", "profile.", "deck.", "info.timer", "info.stopwatch", "info.counter",
-     "flow.toggle", "flow.cycle", "key.switch"].iter().any(|p| kind.starts_with(p))
+     "flow.toggle", "flow.cycle", "key.switch", "game.cooldown"].iter().any(|p| kind.starts_with(p))
 }
 
 fn change(a: &Action) -> Change {
@@ -145,7 +148,7 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
             once.p.insert("repeat".into(), json!("once"));
             return macros::run(hub, &once, origin);
         }
-        if k.starts_with("pack.") || k == "game.key" {
+        if k.starts_with("pack.") || k == "game.key" || k == "game.own" {
             return os::tap_for(keys(a), GAME_TAP);
         }
         momentary(hub, a, origin, true)?;
@@ -174,8 +177,41 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
             macros::stop_all(hub);
             Ok(())
         }
-        "game.key" if a.str("mode") == "toggle" => macros::latch(hub, origin, Hold::Keys(need(a, "keys", "a key")?.into())),
-        "game.key" => os::tap_for(need(a, "keys", "a key")?, a.num("ms", 55.0).clamp(1.0, 10_000.0) as u64),
+        "game.key" | "game.own" => {
+            let key = need(a, if k == "game.own" { "key" } else { "keys" }, "a key")?;
+            let ms = a.num("ms", GAME_TAP as f64).clamp(1.0, 10_000.0) as u64;
+            match a.str("mode") {
+                "toggle" => macros::latch(hub, origin, Hold::Keys(key.into())),
+                "double" => {
+                    os::tap_for(key, GAME_TAP)?;
+                    pause(70);
+                    os::tap_for(key, GAME_TAP)
+                }
+                _ => os::tap_for(key, ms),
+            }
+        }
+        "game.cycle" => os::tap_for(&next_key(a)?, GAME_TAP),
+        "game.chat" => {
+            let text = need(a, "text", "a message")?;
+            os::tap_for(need(a, "keys", "the key that opens the chat")?, GAME_TAP)?;
+            pause(a.num("ms", 150.0).clamp(0.0, 5000.0) as u64);
+            os::type_text(text)?;
+            if a.bool("enter") {
+                pause(50);
+                os::tap_for("Enter", GAME_TAP)?;
+            }
+            Ok(())
+        }
+        "text.date" => os::type_text(&date(a.str("format"))),
+        "text.line" => {
+            let all: Vec<&str> = a.str("text").lines().filter(|l| !l.trim().is_empty()).collect();
+            if all.is_empty() {
+                return Err("This key still needs some lines of text".into());
+            }
+            let i = if a.str("order") == "next" { turn_of(a.str("text"), 1, all.len()) } else { random() % all.len() };
+            os::type_text(all[i])?;
+            if a.bool("enter") { os::tap("Enter") } else { Ok(()) }
+        }
 
         "mouse.click" => os::mouse_click(a.str("button")),
         "mouse.latch" => macros::latch(hub, origin, Hold::Mouse(a.str("button").into())),
@@ -229,6 +265,23 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
                 again: a.str("restart").into(),
             })
             .map_err(|e| e.to_string()),
+        "sound.random" => {
+            let dir = need(a, "path", "a folder with sounds")?;
+            let all: Vec<_> = std::fs::read_dir(dir).map_err(|_| "The folder with sounds was not found")?.flatten().map(|f| f.path())
+                .filter(|f| f.extension().is_some_and(|e| {
+                    ["mp3", "wav", "ogg", "flac", "m4a", "aac"].contains(&e.to_string_lossy().to_lowercase().as_str())
+                })).collect();
+            if all.is_empty() {
+                return Err("There are no sounds in this folder".into());
+            }
+            hub.sound
+                .send(sound::Cmd::Play {
+                    path: all[random() % all.len()].to_string_lossy().into(),
+                    volume: a.num("volume", 80.0) as f32 / 100.0,
+                    again: "restart".into(),
+                })
+                .map_err(|e| e.to_string())
+        }
         "sound.stop" => hub.sound.send(sound::Cmd::Stop).map_err(|e| e.to_string()),
 
         "vol.mute" => os::change_level(false, Change::Mute(switch(a))),
@@ -325,6 +378,35 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
     }
 }
 
+/// Goes through a list one by one. Keys with the same list share their place, so a knob can go both ways.
+fn turn_of(list: &str, step: i64, len: usize) -> usize {
+    static AT: std::sync::Mutex<std::collections::BTreeMap<String, i64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut all = AT.lock().unwrap();
+    let at = all.entry(list.into()).or_insert(if step > 0 { -1 } else { 0 });
+    *at = (*at + step).rem_euclid(len as i64);
+    *at as usize
+}
+
+fn next_key(a: &Action) -> Res<String> {
+    let all: Vec<&str> = ["k1", "k2", "k3", "k4", "k5", "k6"].iter().map(|k| a.str(k)).filter(|k| !k.is_empty()).collect();
+    if all.is_empty() {
+        return Err("This key still needs some keys to go through".into());
+    }
+    let step = if a.str("dir") == "prev" { -1 } else { 1 };
+    Ok(all[turn_of(&all.join(" "), step, all.len())].into())
+}
+
+fn date(format: &str) -> String {
+    let f = match format {
+        "time" => "%H:%M",
+        "iso" => "%Y-%m-%d",
+        "both" => "%d.%m.%Y %H:%M",
+        "us" => "%m/%d/%Y",
+        _ => "%d.%m.%Y",
+    };
+    chrono::Local::now().format(f).to_string()
+}
+
 /// The clock is random enough for a key press.
 fn random() -> usize {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as usize / 1000)
@@ -394,4 +476,26 @@ fn http(a: &Action) -> Res {
         agent.run(r.body(body.to_string()).map_err(|e| e.to_string())?)
     };
     res.map(|_| ()).map_err(|e| format!("Web request failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::act;
+
+    #[test]
+    fn keys_in_turn_go_both_ways() {
+        let a = |dir: &str| act("game.cycle", json!({"dir": dir, "k1": "KeyA|A", "k2": "KeyB|B", "k3": "KeyC|C"}));
+        let go = |d: &str| next_key(&a(d)).unwrap();
+        assert_eq!([go("next"), go("next"), go("next"), go("next")], ["KeyA|A", "KeyB|B", "KeyC|C", "KeyA|A"]);
+        assert_eq!([go("prev"), go("prev")], ["KeyC|C", "KeyB|B"]);
+        assert!(next_key(&act("game.cycle", json!({}))).is_err());
+    }
+
+    #[test]
+    fn own_keys_follow_the_deck_key() {
+        let a = act("game.own", json!({"key": "F13", "mode": "follow"}));
+        assert!(is_momentary(&a));
+        assert_eq!(keys(&a), "F13");
+    }
 }

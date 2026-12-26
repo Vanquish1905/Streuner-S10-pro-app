@@ -9,11 +9,12 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **149 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+- **161 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
   web requests and multi-step actions
 - **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
   held, or until the next press
 - **Mouse**: move to a point, click there, drag, hold a button, or move along the X or Y axis with a knob
+- **Own keys for games**: give the game new keys that no keyboard has, such as "Map", and see their names in Minecraft's controls
 - **Games**: keys are held for as long as you hold the deck key. Ready-made keys for Minecraft and other games, your own keys
   for abilities and ults, mute, and a knob for the sound of the game in front
 - **Clips**: Medal, FTHR Clips, OBS replay, Xbox Game Bar, NVIDIA, Discord and others
@@ -61,7 +62,7 @@ This needs the repository to be public. While it is private, add a read-only tok
 2. Start **Actions > Build > Run workflow** on `main`. It builds all installers and publishes them as a release.
 
 Nothing is built automatically, because builds of private repositories use up GitHub Actions minutes. You can also build
-on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.2.1`.
+on your own PC with `npm run tauri build` and upload the installers to a new release named like `v0.3.0`.
 
 ## Discord and OBS
 
@@ -82,6 +83,19 @@ These are controlled through their shortcuts. If you changed a shortcut in the p
 deck key. For FTHR Clips, set a shortcut in FTHR Clips and enter the same one in S10 Studio.
 
 ## Games
+
+### Own keys
+
+Put **Own key for a game** on a deck key and type a title, such as Map. In the game's controls, click the function and press the
+deck key. The game gets a new key (F13 to F24, then eight extra ones), so nothing on your keyboard is taken.
+
+Minecraft would show "F14" for it. Click **Show my names in Minecraft**, then turn on the resource pack **S10 Studio** once under
+**Options > Resource Packs**, and it shows "Map". This works with Minecraft Java 1.13 and newer, also in Prism, Modrinth and
+CurseForge. After renaming a key, press F3 + T in the game.
+
+Not every game accepts keys above F12. For those, use **Game key** with a key you don't need.
+
+### Anti-cheat
 
 The deck presses normal keyboard keys. Some games with anti-cheat ignore or forbid simulated keys and macros, so check the rules
 of the game before you use macros online.
@@ -114,7 +128,7 @@ npm run tauri dev
 | --- | --- |
 | Actions shown in the app | `shared/actions.json` |
 | Device protocol | `src-tauri/src/protocol.rs`, `device.rs` |
-| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `ha.rs`, `feeds.rs`, `platform/` |
+| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `ha.rs`, `mc.rs`, `feeds.rs`, `platform/` |
 | Knob presets and ready-made profiles | `shared/presets.json` |
 | Interface | `src/` |
 

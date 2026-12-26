@@ -76,6 +76,8 @@ pub struct Engine {
     held: HashMap<usize, Held>,
     toggles: HashMap<String, bool>,
     watches: HashMap<String, Watch>,
+    /// The last press or release of each control that works while it is held.
+    order: HashMap<usize, std::thread::JoinHandle<()>>,
     counters: HashMap<String, f64>,
     alerts: HashMap<usize, Instant>,
     last_input: Instant,
@@ -112,7 +114,7 @@ impl Engine {
             brightness: cfg.settings.brightness,
             page: String::new(),
             cfg, hub, connected: false, overlay: None, detached: false, sent: [0; TILES], gui: [0; TILES],
-            held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), counters: HashMap::new(),
+            held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), order: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
             flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
             due: HashMap::new(), asking: Default::default(),
@@ -209,10 +211,9 @@ impl Engine {
 
     /// Never leave a microphone or a key stuck because the page changed under the finger.
     fn release_all(&mut self) {
-        for (_, h) in self.held.drain() {
+        for (i, h) in std::mem::take(&mut self.held) {
             if h.momentary {
-                let hub = self.hub.clone();
-                std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, &h.origin, false)));
+                self.momentary(i, h.tile.press, h.origin, false, Duration::ZERO);
             }
         }
     }
@@ -427,12 +428,16 @@ impl Engine {
             if w.rang || w.since.is_none() || !origin.starts_with(&prefix) {
                 continue;
             }
-            let Some(t) = find_tile(&self.cfg, origin).filter(|t| t.press.kind == "info.timer") else { continue };
+            let Some(t) = find_tile(&self.cfg, origin).filter(|t| matches!(t.press.kind.as_str(), "info.timer" | "game.cooldown")) else { continue };
             if w.elapsed() >= timer_length(&t.press) {
                 w.rang = true;
                 let path = t.press.str("sound").to_string();
                 if !path.is_empty() {
                     let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into() });
+                }
+                if t.press.kind == "game.cooldown" {
+                    *w = Watch::default(); // ready again
+                    continue;
                 }
                 self.hub.toast(&format!("{} is done", if t.title.is_empty() { "Countdown" } else { &t.title }));
             }
@@ -561,19 +566,31 @@ impl Engine {
         let momentary = actions::is_momentary(&tile.press);
         let waits = !momentary && (wait || !tile.hold.kind.is_empty() || resets(&tile.press.kind));
         if momentary {
-            let (hub, a, o) = (self.hub.clone(), tile.press.clone(), origin.clone());
-            std::thread::spawn(move || report(&hub, &o, actions::momentary(&hub, &a, &o, true)));
+            self.momentary(i, tile.press.clone(), origin.clone(), true, Duration::ZERO);
         } else if !waits {
             self.start(tile.press.clone(), origin.clone());
         }
         self.held.insert(i, Held { tile, since: Instant::now(), origin, fired: !waits, momentary });
     }
 
+    /// Press or release, always after the one before. Otherwise a quick tap could leave a key stuck.
+    fn momentary(&mut self, i: usize, a: Action, origin: String, down: bool, wait: Duration) {
+        let (hub, before) = (self.hub.clone(), self.order.remove(&i));
+        self.order.insert(i, std::thread::spawn(move || {
+            if let Some(b) = before {
+                let _ = b.join();
+            }
+            std::thread::sleep(wait);
+            report(&hub, &origin, actions::momentary(&hub, &a, &origin, down));
+        }));
+    }
+
     fn release(&mut self, i: usize) {
         let Some(h) = self.held.remove(&i) else { return };
         if h.momentary {
-            let hub = self.hub.clone();
-            std::thread::spawn(move || report(&hub, &h.origin, actions::momentary(&hub, &h.tile.press, &h.origin, false)));
+            // Games look at the keyboard once per picture, so a very quick tap is made a little longer.
+            let rest = Duration::from_millis(actions::GAME_TAP).saturating_sub(h.since.elapsed());
+            self.momentary(i, h.tile.press, h.origin, false, rest);
         } else if !h.fired {
             self.start(h.tile.press, h.origin);
         }
@@ -656,6 +673,14 @@ impl Engine {
                 let w = self.watches.entry(origin.into()).or_default();
                 if w.rang { *w = Watch::default() } else { w.toggle() }
             }
+            "game.cooldown" => {
+                self.start(crate::config::act("game.key", json!({"keys": a.str("keys"), "mode": "tap"})), origin.into());
+                // Pressing again while it counts must not start over.
+                let w = self.watches.entry(origin.into()).or_default();
+                if w.since.is_none() {
+                    w.toggle();
+                }
+            }
             "info.stopwatch" => self.watches.entry(origin.into()).or_default().toggle(),
             "info.counter" => *self.counters.entry(counter_name(a, origin)).or_default() += a.num("step", 1.0),
             "key.switch" => {
@@ -718,6 +743,15 @@ impl Engine {
                     ..Default::default()
                 }
             }
+            "game.cooldown" => match self.watches.get(origin).filter(|w| w.since.is_some()) {
+                None => Live::default(),
+                Some(w) => {
+                    let all = timer_length(a);
+                    let left = all.saturating_sub(w.elapsed()).as_secs_f64().ceil();
+                    let big = if left < 60.0 { format!("{left}") } else { clock(Duration::from_secs(left as u64)) };
+                    Live { big: Some(big), bar: Some((left / all.as_secs_f64()) as f32), ..Default::default() }
+                }
+            },
             "info.stopwatch" => {
                 let w = self.watches.get(origin);
                 Live {
@@ -749,7 +783,7 @@ impl Engine {
             }),
             "info.until" => until(a.str("date"), now.naive_local()),
             "info.dice" => ask().unwrap_or_default(),
-            "macro.run" | "key.repeat" | "key.latch" | "mouse.latch" | "game.key" => lit(st.active.contains(origin)),
+            "macro.run" | "key.repeat" | "key.latch" | "mouse.latch" | "game.key" | "game.own" => lit(st.active.contains(origin)),
             k if k.starts_with("ha.") => ask().unwrap_or_default(),
             _ if feeds::every(a).is_some() => ask().unwrap_or_else(|| text("…".into())),
             _ => Live::default(),
@@ -936,6 +970,9 @@ fn resets(kind: &str) -> bool {
 }
 
 fn timer_length(a: &Action) -> Duration {
+    if a.kind == "game.cooldown" {
+        return Duration::from_secs_f64(a.num("seconds", 60.0).clamp(1.0, 36_000.0));
+    }
     Duration::from_secs_f64((a.num("minutes", 5.0) * 60.0).clamp(1.0, 360_000.0))
 }
 
@@ -1188,6 +1225,29 @@ mod tests {
         r.until("runs", |r| r.tile(0) != full);
         r.send(Input::Key { i: 0, down: true });
         r.until("reset", |r| r.tile(0) == full);
+    }
+
+    #[test]
+    fn quick_taps_never_leave_it_pressed() {
+        let r = rig("quick", |c, _| c.profiles[0].pages[0].keys[0] = key("discord.ptt", json!({})));
+        r.hub.update(|s| s.discord.connected = true);
+        for _ in 0..12 {
+            r.tap(0);
+        }
+        for n in 0..24 {
+            let muted = n % 2 == 1; // talking first, then muted again
+            let c = r.discord.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert!(matches!(c, crate::discord::Cmd::Mute(Some(m)) if m == muted), "{n}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn cooldown_counts_and_gets_ready_again() {
+        let r = rig("cooldown", |c, _| c.profiles[0].pages[0].keys[0] = key("game.cooldown", json!({"seconds": 1, "keys": "F13|F13"})));
+        let ready = r.tile(0);
+        r.tap(0);
+        r.until("counting", |r| r.tile(0) != ready);
+        r.until("ready again", |r| r.tile(0) == ready);
     }
 
     /// Every action in the menu must be known to the program.

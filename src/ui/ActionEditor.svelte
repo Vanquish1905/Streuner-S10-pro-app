@@ -7,6 +7,7 @@
   import Entity from './Entity.svelte';
   import Icon from './Icon.svelte';
   import Macro from './Macro.svelte';
+  import OwnKey from './OwnKey.svelte';
   import Point from './Point.svelte';
   import Self from './ActionEditor.svelte';
 
@@ -25,6 +26,7 @@
   const val = (f: FieldDef) => p[f.k] ?? f.default ?? '';
 
   const visible = (f: FieldDef) => {
+    if (action.kind === 'game.own' && f.k === 'name' && tile) return false; // the title is the name
     const [k, v] = f.show?.split('=') ?? [];
     return !k || String(val(kind!.fields.find((x) => x.k === k)!)) === v;
   };
@@ -44,21 +46,12 @@
   async function browse(f: FieldDef) {
     const filters = f.type === 'sound' ? [{ name: 'Sounds', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac'] }] : undefined;
     const r = await open({ directory: f.type === 'folder', filters });
-    if (r) {
-      set(f.k, r);
-      const name = String(r).split(/[\\/]/).pop() ?? '';
-      if (tile && !tile.title) tile.title = name.replace(/\.\w{1,5}$/, '');
-    }
+    if (r) set(f.k, r);
   }
   async function site() {
     if (!tile) return;
     busy = true;
     const url = String(p.url ?? '');
-    if (!tile.title) {
-      const host = url.replace(/^https?:\/\//i, '').replace(/^www\./, '').split(/[/:?#]/)[0].split('.');
-      const name = host.length > 1 ? host[host.length - 2] : '';
-      if (name && !/^\d+$/.test(name)) tile.title = name[0].toUpperCase() + name.slice(1);
-    }
     await applyFavicon(tile, url);
     busy = false;
   }
@@ -79,6 +72,7 @@
 </script>
 
 {#if kind?.desc}<p class="dim small">{kind.desc}</p>{/if}
+{#if action.kind === 'game.own' && tile && !tile.title}<p class="note">Type a title above, such as Map. It is also the name of this key.</p>{/if}
 {#if action.kind.startsWith('discord.') && !S.services.discord.connected}
   <p class="note">Discord isn't connected yet. <button class="link" onclick={() => (S.settings = 'discord')}>Connect it</button> to control it directly.</p>
 {:else if action.kind.startsWith('obs.') && !S.services.obs.connected}
@@ -97,9 +91,10 @@
       {:else if f.type === 'textarea'}<textarea value={val(f)} {...typing(f)}></textarea>
       {:else if f.type === 'macro'}<Macro value={val(f) || []} onset={(v) => set(f.k, v)} />
       {:else if f.type === 'point'}<Point x={p[f.k] ?? 0} y={p[f.k.replace('x', 'y')] ?? 0} onset={(x, y) => onset({ ...action, p: { ...p, [f.k]: x, [f.k.replace('x', 'y')]: y } })} />
+      {:else if f.type === 'own_key'}<OwnKey value={val(f)} name={tile ? tile.title : String(p.name ?? '')} onset={(v) => set(f.k, v)} />
       {:else if f.type === 'color'}<input type="color" value={val(f)} oninput={(e) => set(f.k, e.currentTarget.value)} />
       {:else if f.type === 'datetime'}<input type="datetime-local" value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)} />
-      {:else if f.type === 'ha_entity'}<Entity value={val(f)} domains={f.domains ?? ''} onpick={(id, name) => { set(f.k, id); if (tile && !tile.title) tile.title = name; }} />
+      {:else if f.type === 'ha_entity'}<Entity value={val(f)} domains={f.domains ?? ''} onpick={(id) => set(f.k, id)} />
       {:else if f.type === 'number'}
         <input type="number" step="any" min={f.min} max={f.max} value={val(f)} oninput={(e) => e.currentTarget.value !== '' && set(f.k, +e.currentTarget.value)} />
       {:else if f.type === 'select'}
@@ -131,7 +126,7 @@
         <datalist id="sounding">{#each sounding as a}<option value={a}></option>{/each}</datalist>
         {#if sounding.length}<div class="chips">{#each sounding as a}<button class="small" onclick={() => set(f.k, a)}>{a}</button>{/each}</div>{/if}
       {:else if f.type === 'obs_scene' && S.services.obs.connected}
-        <select value={val(f)} onchange={(e) => { set(f.k, e.currentTarget.value); if (tile && !tile.title) tile.title = e.currentTarget.value; }}><option value="">Choose…</option>{#each S.services.obs.scenes as x}<option>{x}</option>{/each}</select>
+        <select value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)}><option value="">Choose…</option>{#each S.services.obs.scenes as x}<option>{x}</option>{/each}</select>
       {:else if f.type === 'obs_input' && S.services.obs.connected}
         <select value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)}><option value="">Choose…</option>{#each Object.keys(S.services.obs.inputs) as x}<option>{x}</option>{/each}</select>
       {:else if f.type === 'steps'}

@@ -50,9 +50,9 @@
   const preview = $derived(S.sel?.type === 'key' ? S.tiles[S.sel.i] : S.sel?.type === 'strip' ? S.tiles[10 + S.sel.i] : '');
 </script>
 
-{#snippet pickButton(a: Action, set: (a: Action) => void, none = false)}
+{#snippet pickButton(a: Action, set: (a: Action) => void, none = false, title = '')}
   <button class="pick" onclick={() => (picking = { set, none })}>
-    <Icon name={kindOf(a)?.icon ?? 'plus'} size={17} /><span class="grow">{kindOf(a)?.name ?? 'Choose an action'}</span><span class="dim small">Change</span>
+    <Icon name={kindOf(a)?.icon ?? 'plus'} size={17} /><span class="grow">{(a.kind === 'game.own' && (a.p?.name || title)) || kindOf(a)?.name || 'Choose an action'}</span><span class="dim small">Change</span>
   </button>
 {/snippet}
 
@@ -130,7 +130,7 @@
         {/if}
         {#key S.sel.type + S.sel.i + tab + tile[tab].kind}
           {#if tab === 'hold'}<p class="dim small">Optional: a second action that runs when you hold the key for half a second.</p>{/if}
-          {@render pickButton(tile[tab], (a) => setAction(tile, tab, a), tab === 'hold')}
+          {@render pickButton(tile[tab], (a) => setAction(tile, tab, a), tab === 'hold', tab === 'press' ? tile.title : '')}
           <ActionEditor action={tile[tab]} tile={tab === 'press' ? tile : undefined} onset={(a) => setAction(tile, tab, a)} />
         {/key}
         <details>

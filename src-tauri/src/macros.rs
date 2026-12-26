@@ -151,25 +151,37 @@ fn steps(a: &Action) -> Vec<Step> {
 
 /// Plays a macro in the calling thread until it is done or stopped.
 pub fn run(hub: &Shared, a: &Action, origin: &str) -> Res {
+    match begin(hub, a, origin)? {
+        Some((steps, token)) => finish(hub, a, origin, &steps, &token),
+        None => Ok(()),
+    }
+}
+
+/// Registers a macro, so that it can be stopped from now on. `None` if there is nothing to start.
+#[allow(clippy::type_complexity)]
+fn begin(hub: &Shared, a: &Action, origin: &str) -> Res<Option<(Vec<Step>, Arc<AtomicBool>)>> {
     let steps = steps(a);
     if steps.is_empty() {
         return Err("This macro is still empty".into());
     }
-    let mode = a.str("repeat");
-    if mode == "toggle" && stop(origin) {
-        return Ok(());
+    if a.str("repeat") == "toggle" && stop(origin) {
+        return Ok(None);
     }
     let token = Arc::new(AtomicBool::new(false));
     {
         let mut r = RUNNING.lock().unwrap();
         let r = r.get_or_insert_with(HashMap::new);
         if r.contains_key(origin) {
-            return Ok(()); // still busy with the last press
+            return Ok(None); // still busy with the last press
         }
         r.insert(origin.into(), token.clone());
     }
     active(hub, origin, true);
-    let times = match mode {
+    Ok(Some((steps, token)))
+}
+
+fn finish(hub: &Shared, a: &Action, origin: &str, steps: &[Step], token: &AtomicBool) -> Res {
+    let times = match a.str("repeat") {
         "times" => a.num("times", 3.0).clamp(1.0, 100_000.0) as u64,
         "held" | "toggle" => u64::MAX,
         _ => 1,
@@ -178,9 +190,9 @@ pub fn run(hub: &Shared, a: &Action, origin: &str) -> Res {
     let mut down = vec![];
     let mut result = Ok(());
     for i in 0..times {
-        result = play(&steps, speed, &token, &mut down);
+        result = play(steps, speed, token, &mut down);
         // The short pause keeps an endless macro without any wait from flooding the PC.
-        if result.is_err() || token.load(Ordering::Relaxed) || i + 1 < times && !wait(5, &token) {
+        if result.is_err() || token.load(Ordering::Relaxed) || i + 1 < times && !wait(5, token) {
             break;
         }
     }
@@ -192,17 +204,18 @@ pub fn run(hub: &Shared, a: &Action, origin: &str) -> Res {
     result
 }
 
-/// A macro that runs while the key is held.
+/// A macro that runs while the key is held. Both calls return at once.
 pub fn momentary(hub: &Shared, a: &Action, origin: &str, down: bool) -> Res {
-    if down {
-        return run(hub, a, origin);
-    }
-    // A very quick tap can be released before the macro has started.
-    for _ in 0..20 {
-        if stop(origin) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+    if !down {
+        stop(origin);
+    } else if let Some((steps, token)) = begin(hub, a, origin)? {
+        let (hub, a, origin) = (hub.clone(), a.clone(), origin.to_string());
+        std::thread::spawn(move || {
+            if let Err(e) = finish(&hub, &a, &origin, &steps, &token) {
+                hub.toast(&e);
+                hub.send(crate::hub::Msg::Failed(origin));
+            }
+        });
     }
     Ok(())
 }

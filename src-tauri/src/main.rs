@@ -9,6 +9,7 @@ mod feeds;
 mod ha;
 mod hub;
 mod macros;
+mod mc;
 mod obs;
 mod platform;
 mod protocol;
@@ -88,10 +89,15 @@ fn save_config(hub: Hubs, mut config: Config) -> Res {
     if *cur == config {
         return Ok(());
     }
+    let mc = &config.settings.mc_profile;
+    let renamed = *mc == cur.settings.mc_profile && !mc.is_empty() && mc::names(&config, mc) != mc::names(&cur, mc);
     hub.store.save(&config).map_err(|e| format!("Could not save: {e}"))?;
     *cur = config;
     drop(cur);
     hub.send(Msg::Config);
+    if renamed {
+        let _ = mc::update(&hub.cfg.read().unwrap().clone());
+    }
     if discord {
         let _ = hub.discord.send(discord::Cmd::Reconnect { authorize: false });
     }
@@ -128,6 +134,13 @@ fn stop_macros(hub: Hubs) {
 #[tauri::command(async)]
 fn mouse_position() -> Res<(i32, i32)> {
     platform::mouse_pos()
+}
+
+/// Lets Minecraft show the names of the user's own keys.
+#[tauri::command(async)]
+fn minecraft_names(hub: Hubs) -> Res<usize> {
+    let cfg = hub.cfg.read().unwrap().clone();
+    mc::update(&cfg)
 }
 
 #[tauri::command(async)]
@@ -320,7 +333,7 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
     let mut p: Profile = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
     p.id = format!("p{}", std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis()));
     let probe = Config { profiles: vec![p.clone()], ..Default::default() };
-    let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text", "macro.run", "info.command", "clip.fthr", "ha."].iter().any(|k| probe.uses(k));
+    let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text", "text.line", "game.chat", "macro.run", "info.command", "clip.fthr", "ha."].iter().any(|k| probe.uses(k));
     Ok(json!({"profile": p, "risky": risky}))
 }
 
@@ -475,7 +488,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(Pending::default())
         .invoke_handler(tauri::generate_handler![
-            start, save_config, set_secret, stop_macros, mouse_position, ha_entities, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
+            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, discord_connect, open_link, goto_page, press, list_apps, app_icon, use_app_icon,
             use_favicon, import_picture, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update

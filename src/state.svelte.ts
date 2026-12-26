@@ -69,16 +69,39 @@ export const page = () => profile().pages.find((p) => p.id === S.page) ?? profil
 export const uid = () => Math.random().toString(36).slice(2, 9);
 export const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
 
+/** Keys that no keyboard has. Linux desktops use some of them, for example to mute the microphone, so those come last. */
+export function ownKeys(): string[] {
+  const f = Array.from({ length: 12 }, (_, i) => `F${i + 13}`);
+  const extra = Array.from({ length: 8 }, (_, i) => `Own${i + 1}`);
+  const taken = S.linux ? ['F13', 'F20', 'F21', 'F22', 'F23'] : [];
+  return [...f.filter((k) => !taken.includes(k)), ...extra, ...taken];
+}
+/** Own keys of this profile and what they are called. */
+export function ownUses(p = profile()): Map<string, string> {
+  const m = new Map<string, string>();
+  const look = (x: any, title = '') => {
+    if (!x || typeof x !== 'object') return;
+    if (x.kind === 'game.own' && x.p?.key) m.set(x.p.key, m.get(x.p.key) || x.p.name || title);
+    for (const [k, v] of Object.entries(x)) look(v, k === 'press' ? (x.title ?? '') : k === 'hold' ? '' : title);
+  };
+  look(p.pages);
+  return m;
+}
+const freeKey = (p?: Profile) => { const used = ownUses(p); return ownKeys().find((k) => !used.has(k)) ?? ''; };
+
 export function newAction(kind: string): Action {
   const p: Record<string, any> = {};
-  for (const f of kinds().find((k) => k.kind === kind)?.fields ?? []) if (f.default !== undefined) p[f.k] = f.default;
+  for (const f of kinds().find((k) => k.kind === kind)?.fields ?? []) {
+    if (f.default !== undefined) p[f.k] = f.default;
+    if (f.type === 'own_key') p[f.k] = freeKey();
+  }
   return { kind, p };
 }
-/** A chosen command of a program gives the key its name and symbol, unless the user set their own. */
+/** A chosen command of a program gives the key its symbol, unless the user set their own. New keys have no title. */
 export function dress(t: Tile, old?: Action) {
   const find = (a?: Action) => (a?.kind.startsWith('pack.') ? kindOf(a)?.fields[0].options?.find((o) => o[0] === a.p?.cmd) : undefined);
   const [was, is] = [find(old), find(t.press)];
-  if (!t.title || t.title === was?.[1]) t.title = is?.[1] ?? '';
+  if (t.title && t.title === was?.[1]) t.title = is?.[1] ?? '';
   if (!t.icon || t.icon_auto) {
     const i = is?.[2];
     if (is || was) Object.assign(t, { icon: i ? (i.includes(':') ? i : `lucide:${i}`) : '', icon_auto: !!i });
@@ -184,6 +207,7 @@ export function addTemplate(x: ProfilePreset) {
   p.strip = x.strip.map(tile);
   p.dials = x.dials.map((n) => presetDial(S.presets.knobs.find((k) => k.name === n)!));
   const prof: Profile = { id: uid(), name: x.name, apps: [...x.apps], pages: [p] };
+  for (const t of [...p.keys, ...p.strip]) if (t?.press.kind === 'game.own') t.press.p = { ...t.press.p, key: freeKey(prof) };
   S.cfg.profiles.push(prof);
   goto(prof.id, p.id);
 }
@@ -202,7 +226,6 @@ export function place(kind: string, s: Sel) {
       f.keys[0] = newTile('folder.back');
       profile().pages.push(f);
       t.press.p = { page: f.id };
-      t.title = 'New folder';
     }
     setTile(s, t);
   }
@@ -241,9 +264,9 @@ export function clear(s = S.sel) {
   else setTile(s, null);
 }
 
-/** Uses the program's own icon and name for a key, unless the user chose something else. */
+/** Uses the program's own icon for a key, unless the user chose something else. */
 export async function applyApp(t: Tile, app: { id: string; name: string }, oldName: string) {
-  if (!t.title || t.title === oldName) t.title = app.name;
+  if (t.title && t.title === oldName) t.title = app.name;
   if (t.icon && !t.icon_auto) return;
   try {
     const icon = await invoke<string>('use_app_icon', { id: app.id });

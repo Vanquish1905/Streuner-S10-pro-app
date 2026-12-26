@@ -201,6 +201,8 @@ pub struct Settings {
     /// Show on the touch strip what a knob does while it is turned.
     pub knob_display: bool,
     pub ha_url: String,
+    /// The profile whose key names Minecraft shows. Empty = not used.
+    pub mc_profile: String,
     pub theme: String,
     pub onboarded: bool,
 }
@@ -228,6 +230,7 @@ impl Default for Settings {
             discord_client_id: String::new(),
             knob_display: true,
             ha_url: String::new(),
+            mc_profile: String::new(),
             theme: "dark".into(),
             onboarded: false,
         }
