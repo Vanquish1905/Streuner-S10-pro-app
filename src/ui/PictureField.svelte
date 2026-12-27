@@ -27,8 +27,8 @@
       <input class="num" type="number" min="1" max="30" value={S.cfg.settings.video_fps} onchange={(e) => type(e.currentTarget)} /></span>
       <input type="range" min="1" max="30" aria-label="Pictures per second" bind:value={S.cfg.settings.video_fps} /></label>
     <label class="fps"><span>Darker behind keys: {S.cfg.settings.video_dim}%</span><input type="range" min="0" max="80" step="5" bind:value={S.cfg.settings.video_dim} /></label>
-    <small class="dim">For all videos. {#if S.videoFps >= 0 && S.device}Your deck shows {S.videoFps} right now.{/if} More looks smoother but needs more power. If the deck can't keep up, it skips pictures.</small>
-  {:else if video}<small class="dim">Videos and GIFs play without sound, up to 60 seconds, and start over at the end.</small>{/if}
+    <small class="dim">For all videos. {#if S.videoFps >= 0 && S.device}Your deck shows {S.videoFps} right now.{/if} If it can't keep up, it skips pictures. Videos over 2 minutes never get more FPS than when you added them.</small>
+  {:else if video}<small class="dim">Videos and GIFs play without sound and start over at the end. Those over 2 minutes are kept with the FPS set at that moment (at least 15).</small>{/if}
 </div>
 
 <style>

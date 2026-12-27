@@ -101,6 +101,8 @@ pub struct Engine {
     /// Since when moving pictures run, and whether one is visible.
     film: (Instant, bool),
     video: Video,
+    /// Which background of a page is shown, by page.
+    chosen: HashMap<String, usize>,
     /// The part of a focus timer that was last announced.
     parts: HashMap<String, usize>,
 }
@@ -119,6 +121,8 @@ struct Video {
     busy: Arc<AtomicBool>,
     sent: Instant,
     count: u32,
+    /// Another moment was chosen, so show it even while paused.
+    jump: bool,
 }
 
 impl Video {
@@ -126,12 +130,12 @@ impl Video {
         let now = Instant::now();
         Video {
             clock: Watch { since: Some(now), ..Default::default() },
-            next: now, on: false, at: 0, gui_at: 0, gui_next: now, busy: Default::default(), sent: now, count: 0,
+            next: now, on: false, at: 0, gui_at: 0, gui_next: now, busy: Default::default(), sent: now, count: 0, jump: false,
         }
     }
 
     fn runs(&self) -> bool {
-        self.on && self.clock.since.is_some()
+        self.on && (self.clock.since.is_some() || self.jump)
     }
 
     /// A deck that is unplugged in between never says that it is done.
@@ -158,7 +162,7 @@ impl Engine {
             held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), order: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
             flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
-            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false), video: Video::new(), parts: HashMap::new(),
+            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false), video: Video::new(), chosen: HashMap::new(), parts: HashMap::new(),
         };
         e.page = e.first_page();
         e
@@ -173,7 +177,7 @@ impl Engine {
                 until = until.min(now + Duration::from_millis(render::FRAME));
             }
             if self.video.runs() && !self.video.waits() {
-                until = until.min(self.video.next);
+                until = until.min(if self.video.jump { now } else { self.video.next });
             }
             for h in self.held.values().filter(|h| !h.fired) {
                 until = until.min(h.since + HOLD);
@@ -283,10 +287,14 @@ impl Engine {
                 }
             }
             Msg::Config => {
+                let shown = self.background();
                 let old = std::mem::replace(&mut self.cfg, self.hub.cfg.read().unwrap().clone());
                 self.hub.renderer.forget_pictures();
                 if !self.profile().pages.iter().any(|p| p.id == self.page) {
                     self.page = self.first_page();
+                }
+                if self.background() != shown {
+                    self.play_from(Duration::ZERO, true); // a new video starts at its beginning
                 }
                 let (a, b) = (&old.settings, &self.cfg.settings);
                 let light = a.brightness != b.brightness || a.led_on != b.led_on || a.led_color != b.led_color;
@@ -754,7 +762,14 @@ impl Engine {
                 }
             }
             "deck.video" => match a.str("mode") {
-                "restart" => self.video.clock = Watch { since: Some(Instant::now()), ..Default::default() },
+                "restart" => self.play_from(Duration::ZERO, true),
+                m @ ("forward" | "back") => {
+                    if let Some((at, all)) = self.position() {
+                        let step = Duration::from_secs_f64(a.num("step", 10.0).clamp(0.0, 86400.0));
+                        let to = if m == "back" { at.saturating_sub(step) } else { at + step };
+                        self.play_from(if to < all { to } else { Duration::ZERO }, self.video.clock.since.is_some());
+                    }
+                }
                 m => {
                     let runs = self.video.clock.since.is_some();
                     if match m { "play" => !runs, "pause" => runs, _ => true } {
@@ -762,6 +777,18 @@ impl Engine {
                     }
                 }
             },
+            "deck.background" => {
+                let n = self.page().backgrounds().len();
+                if n < 2 {
+                    if !origin.contains("/d") {
+                        self.hub.toast("Add more backgrounds in the page settings first");
+                    }
+                    return;
+                }
+                let i = self.chosen.entry(self.page.clone()).or_default();
+                *i = (*i % n + if a.str("mode") == "prev" { n - 1 } else { 1 }) % n;
+                self.play_from(Duration::ZERO, true);
+            }
             "info.focus" => {
                 let w = self.watches.entry(origin.into()).or_default();
                 w.toggle();
@@ -1001,6 +1028,26 @@ impl Engine {
         }
     }
 
+    /// The picture or video behind the keys.
+    fn background(&self) -> String {
+        let (page, i) = (self.page(), self.chosen.get(&self.page).copied().unwrap_or(0));
+        let all = page.backgrounds();
+        all.get(i % all.len().max(1)).map(|s| s.to_string()).unwrap_or_default()
+    }
+
+    /// Where the video is, and how long it is.
+    fn position(&self) -> Option<(Duration, Duration)> {
+        let covered = self.overlay.map(|o| self.screen(o)).filter(|s| s.0 == "picture" && is_film(s.1));
+        let name = covered.map_or_else(|| self.background(), |s| s.1.to_string());
+        let all = self.hub.renderer.length(&name).filter(|_| is_film(&name))?;
+        Some((Duration::from_millis(self.video.clock.elapsed().as_millis() as u64 % all), Duration::from_millis(all)))
+    }
+
+    fn play_from(&mut self, at: Duration, runs: bool) {
+        self.video.clock = Watch { done: at, since: runs.then(Instant::now), ..Default::default() };
+        self.video.jump = true;
+    }
+
     /// What the strip shows while the knob below it is turned.
     fn knob(&self, i: usize, name: &str, a: &Action, st: &Status) -> (Tile, Live) {
         let shown = match a.kind.as_str() {
@@ -1011,6 +1058,12 @@ impl Engine {
         let live = if a.kind == "deck.brightness" {
             let v = self.brightness as f32 / 100.0;
             Live { big: Some(format!("{}%", self.brightness)), bar: Some(v), ..Default::default() }
+        } else if let ("deck.video", Some((at, all))) = (shown, self.position()) {
+            Live { big: Some(clock(at)), bar: Some(at.as_secs_f32() / all.as_secs_f32()), ..Default::default() }
+        } else if shown == "deck.background" {
+            let n = self.page().backgrounds().len();
+            let i = self.chosen.get(&self.page).map_or(0, |i| i % n.max(1));
+            Live { big: Some(format!("{} / {n}", (i + 1).min(n))), ..Default::default() }
         } else if shown.starts_with("info.") || ["vol.app", "vol.front", "vol.mixer", "discord.output"].contains(&shown) {
             self.live(&Action { kind: shown.into(), p: a.p.clone() }, &self.origin("d", i), st)
         } else {
@@ -1037,7 +1090,7 @@ impl Engine {
         }
         if let Some((_, name, a)) = i.checked_sub(KEYS).and_then(|n| self.flash.get(&n)).filter(|_| self.cfg.settings.knob_display) {
             let (tile, live) = self.knob(i - KEYS, name, a, st);
-            return (Some(tile), page.wallpaper.clone(), live);
+            return (Some(tile), self.background(), live);
         }
         let (tile, slot, n) = if i < KEYS { (&page.keys[i], "k", i) } else { (&page.strip[i - KEYS], "s", i - KEYS) };
         let mut live = tile.as_ref().map(|t| self.live(&t.press, &self.origin(slot, n), st)).unwrap_or_default();
@@ -1047,7 +1100,7 @@ impl Engine {
                 live.frame = self.hub.renderer.frame(icon, self.film.0.elapsed().as_millis() as u64);
             }
         }
-        (tile.clone(), page.wallpaper.clone(), live)
+        (tile.clone(), self.background(), live)
     }
 
     fn compose_overlay(&self, i: usize, o: Overlay) -> (Option<Tile>, String, Live) {
@@ -1074,8 +1127,11 @@ impl Engine {
     /// Goes on to the next picture of a video when it is time and the deck has shown the last one.
     fn play(&mut self) {
         let now = Instant::now();
-        if !self.video.runs() || now < self.video.next || self.video.waits() {
+        if !self.video.runs() || now < self.video.next && !self.video.jump || self.video.waits() {
             return;
+        }
+        if std::mem::take(&mut self.video.jump) {
+            self.video.gui_next = now;
         }
         let step = Duration::from_secs(1) / self.cfg.settings.video_fps.clamp(1, crate::film::RATE);
         // Keeps the rhythm, but never tries to catch up.
@@ -1517,6 +1573,55 @@ mod tests {
         assert!(a == r.tile(7), "paused");
         r.tap(0);
         r.until("runs again", |r| r.tile(7) != a && shown().len() > n);
+    }
+
+    #[test]
+    fn knobs_jump_in_videos_and_switch_backgrounds() {
+        let r = rig("jump", |c, s| {
+            let film = |shades: &[u8]| {
+                let mut m = crate::film::Maker::new(s).unwrap();
+                for (i, v) in shades.iter().enumerate() {
+                    m.add((i as u32 + 1) * 100_000, crate::film::tests::shade(*v)).unwrap();
+                }
+                m.finish(s).unwrap()
+            };
+            let p = &mut c.profiles[0].pages[0];
+            p.wallpaper = film(&[0, 90, 180]);
+            p.wallpapers = vec![film(&[250, 40])];
+            p.keys[0] = key("deck.video", json!({"mode": "pause"}));
+            let jump = |mode| act("deck.video", json!({"mode": mode, "step": 100}));
+            let next = |mode| act("deck.background", json!({"mode": mode}));
+            p.dials[0] = Dial { left: jump("back"), right: jump("forward"), push_left: next("prev"), push_right: next("next"), ..Default::default() };
+        });
+        let shade = |r: &Rig| image::load_from_memory(&r.tile(7)).map_or(-1, |i| i.into_rgb8().get_pixel(50, 50).0[0] as i32);
+        // Films are shown 25 % darker behind keys, but this tile has none.
+        let is = |v: i32| r.until(&format!("shade {v}"), |r| (shade(r) - v).abs() < 6);
+        let turn = |dir| r.send(Input::Turn { i: 0, dir });
+        let (a, b, c) = (0, 90, 180);
+        is(a);
+        turn(1);
+        is(b);
+        r.tap(0); // also works while paused
+        std::thread::sleep(Duration::from_millis(100));
+        turn(1);
+        is(c);
+        turn(1);
+        is(a); // past the end it starts over
+        turn(1);
+        is(b);
+        turn(-1);
+        turn(-1);
+        is(a); // but it never goes back before the start
+        r.send(Input::Push { i: 0, down: true });
+        turn(1);
+        is(250);
+        turn(1);
+        is(a);
+        turn(-1);
+        is(250);
+        r.send(Input::Push { i: 0, down: false });
+        turn(1);
+        is(40);
     }
 
     #[test]

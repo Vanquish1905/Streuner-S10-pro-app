@@ -317,6 +317,11 @@ impl Renderer {
         Some(format!("{name}#{}", r.at(ms)))
     }
 
+    /// How long a video plays, in ms.
+    pub fn length(&self, name: &str) -> Option<u64> {
+        Some(self.reel(name.strip_prefix("file:")?)?.length())
+    }
+
     /// Whether this picture still has to be loaded with `load_film`.
     pub fn new_film(&self, name: &str) -> bool {
         let mut f = self.films.lock().unwrap();

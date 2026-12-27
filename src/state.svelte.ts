@@ -8,10 +8,10 @@ export type Tile = {
 };
 export type Turn = { name: string; left: Action; right: Action };
 export type Dial = Turn & { press: Action; hold?: Action; push_left?: Action; push_right?: Action; speed: number; accel: boolean; more?: Turn[] };
-export type KnobPreset = Turn & { group: string; icon: string; press: Action; accel?: boolean };
+export type KnobPreset = Turn & { group: string; icon: string; press: Action; accel?: boolean; push_left?: Action; push_right?: Action };
 export type ProfilePreset = { name: string; icon: string; desc: string; apps: string[]; keys: Partial<Tile>[]; strip: Partial<Tile>[]; dials: string[] };
 export type Page = {
-  id: string; name: string; parent: string | null; keys: (Tile | null)[]; strip: (Tile | null)[]; dials: Dial[]; wallpaper: string;
+  id: string; name: string; parent: string | null; keys: (Tile | null)[]; strip: (Tile | null)[]; dials: Dial[]; wallpaper: string; wallpapers: string[];
 };
 export type Profile = { id: string; name: string; apps: string[]; pages: Page[] };
 export type Config = { settings: Record<string, any>; profiles: Profile[]; active_profile: string };
@@ -123,7 +123,7 @@ export const newTile = (kind = ''): Tile => ({
 });
 export const newPage = (name: string, parent: string | null = null): Page => ({
   id: uid(), name, parent, keys: Array(10).fill(null), strip: Array(4).fill(null),
-  dials: Array.from({ length: 4 }, () => newDial()), wallpaper: '',
+  dials: Array.from({ length: 4 }, () => newDial()), wallpaper: '', wallpapers: [],
 });
 
 let n = 0;
@@ -194,7 +194,8 @@ export function setTile(s: Sel, t: Tile | null) {
   else if (s.type === 'strip') page().strip[s.i] = t;
 }
 
-export const presetDial = ({ name, left, right, press, accel }: KnobPreset) => newDial({ name, left, right, press, accel: !!accel });
+export const presetDial = ({ name, left, right, press, accel, push_left, push_right }: KnobPreset) =>
+  newDial({ name, left, right, press, accel: !!accel, ...(push_left && { push_left }), ...(push_right && { push_right }) });
 
 /** The knob setup that fits an action from the library. */
 export function dialFor(kind: string): Dial {
@@ -318,7 +319,7 @@ export async function boot() {
   const on = <T>(name: string, f: (v: T) => void) => listen<T>(name, (e) => f(e.payload));
   let quiet: ReturnType<typeof setTimeout>;
   on<number>('video_fps', (n) => { S.videoFps = n; clearTimeout(quiet); quiet = setTimeout(() => (S.videoFps = -1), 2500); });
-  on<number>('video_progress', (n) => { if (S.making) S.making.at = n; });
+  on<[number, number]>('video_progress', ([at, all]) => { if (S.making) Object.assign(S.making, { at, all }); });
   await Promise.all([
     on<{ i: number; src: string }>('tile', (t) => (S.tiles[t.i] = t.src)),
     on<any>('device', (d) => (S.device = d)),

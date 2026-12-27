@@ -130,6 +130,12 @@ pub struct Turn {
     pub right: Action,
 }
 
+impl Page {
+    pub fn backgrounds(&self) -> Vec<&String> {
+        std::iter::once(&self.wallpaper).chain(&self.wallpapers).filter(|w| !w.is_empty()).collect()
+    }
+}
+
 impl Dial {
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
         [&self.left, &self.right, &self.press, &self.hold, &self.push_left, &self.push_right]
@@ -149,6 +155,8 @@ pub struct Page {
     pub dials: Vec<Dial>,
     /// Picture behind all keys of this page.
     pub wallpaper: String,
+    /// More of them, to switch between with a key or knob.
+    pub wallpapers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

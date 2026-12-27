@@ -235,8 +235,26 @@ fn has_ffmpeg() -> bool {
 }
 
 #[tauri::command(async)]
-fn import_video(hub: Hubs, path: String) -> Res<String> {
-    film::from_video(&hub.store, &path, |s| hub.event("video_progress", json!(s)))?.ok_or("FFmpeg is missing".into())
+fn import_video(hub: Hubs, path: String) -> Res<Option<String>> {
+    film::STOP.store(false, Ordering::Relaxed);
+    let fps = hub.cfg.read().unwrap().settings.video_fps;
+    let m = film::from_video(&hub.store, &path, fps, |at, all| hub.event("video_progress", json!([at, all])))?.ok_or("FFmpeg is missing")?;
+    if film::STOP.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    keep_film(&hub, m).map(Some)
+}
+
+#[tauri::command]
+fn stop_video() {
+    film::STOP.store(true, Ordering::Relaxed);
+}
+
+fn keep_film(hub: &Hubs, m: film::Maker) -> Res<String> {
+    if let Some(n) = m.note() {
+        hub.toast(&n);
+    }
+    m.finish(&hub.store)
 }
 
 /// Videos that the window plays and cuts into pictures itself.
@@ -271,7 +289,7 @@ fn film_add(making: State<Making>, shots: Vec<Shot>) -> Res<bool> {
 #[tauri::command(async)]
 fn film_end(hub: Hubs, making: State<Making>, keep: bool) -> Res<Option<String>> {
     match making.0.lock().unwrap().take() {
-        Some(m) if keep => m.finish(&hub.store).map(Some),
+        Some(m) if keep => keep_film(&hub, m).map(Some),
         _ => Ok(None),
     }
 }
@@ -349,19 +367,25 @@ fn setup_access() -> Res<bool> {
 }
 
 #[tauri::command(async)]
-fn export_profile(hub: Hubs, id: String, path: String) -> Res {
+/// Says how many videos were left out because they are too big to share.
+fn export_profile(hub: Hubs, id: String, path: String) -> Res<u32> {
     let c = hub.cfg.read().unwrap();
     let p = c.profiles.iter().find(|p| p.id == id).ok_or("Profile not found")?;
     let body = serde_json::to_string(p).map_err(text)?;
     let mut assets = BTreeMap::new();
+    let mut left_out = std::collections::BTreeSet::new();
     for part in body.split("file:").skip(1) {
         let name: String = part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.').collect();
-        if let Some(data) = hub.store.asset(&name).and_then(|p| std::fs::read(p).ok()) {
+        let file = hub.store.asset(&name);
+        if file.as_ref().and_then(|p| p.metadata().ok()).is_some_and(|m| m.len() > 100 << 20) {
+            left_out.insert(name);
+        } else if let Some(data) = file.and_then(|p| std::fs::read(p).ok()) {
             assets.insert(name, B64.encode(data));
         }
     }
     let out = json!({"s10_studio_profile": 1, "profile": p, "assets": assets});
-    std::fs::write(path, out.to_string()).map_err(text)
+    std::fs::write(path, out.to_string()).map_err(text)?;
+    Ok(left_out.len() as u32)
 }
 
 /// Returns the new profile and whether it contains things that run programs.
@@ -566,7 +590,7 @@ fn main() {
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
             start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
-            use_favicon, import_picture, has_ffmpeg, import_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
+            use_favicon, import_picture, has_ffmpeg, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
         ])

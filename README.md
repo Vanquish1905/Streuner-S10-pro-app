@@ -9,7 +9,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **182 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+- **183 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
   web requests and multi-step actions
 - **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
   held, or until the next press
@@ -104,7 +104,11 @@ can't show that. **Microphone > Mute** can: it mutes your mic for every program.
 
 Click **… > Picture or video behind the whole page** above the deck and choose a video. It is cut into pictures once, so
 playing it needs little power. Set the **pictures per second** (FPS) from 1 to 30 and how dark it is behind keys right below
-it; the app shows how many pictures your deck really manages. Videos play without sound, up to 60 seconds, and start over at the end.
+it; the app shows how many pictures your deck really manages. Videos play without sound, in full
+length, and start over at the end. Videos over 2 minutes are kept with the FPS set when you add them (at least 15),
+because they need space: roughly 25 to 40 MB per minute at 15 FPS. A page can have several backgrounds. The knob setup
+**Background video** jumps back and forth in the video, pauses it when pressed, and goes to the next or previous
+background when turned while held down.
 
 On Windows this works with every video that Windows can play, and with all others if FFmpeg is installed. On Linux, install
 FFmpeg (`sudo apt install ffmpeg`); the .deb package suggests it by itself.

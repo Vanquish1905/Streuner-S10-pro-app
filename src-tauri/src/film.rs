@@ -8,7 +8,7 @@ use std::{
     io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex},
 };
 
 use crate::{
@@ -20,9 +20,17 @@ use crate::{
 const MAGIC: &[u8; 8] = b"S10FILM1";
 /// Pictures a second that are kept. The user can choose fewer at any time.
 pub const RATE: u32 = 30;
-pub const SECONDS: u32 = 60;
-const MAX: usize = (RATE * SECONDS) as usize + 60;
+/// Up to this many seconds, a video keeps all of them. Longer ones would need too much space.
+const SHORT: u32 = 120;
+const MAX: usize = 5_000_000;
+/// The biggest film in bytes, because places in the file have 32 bits.
+const ROOM: u32 = u32::MAX - (1 << 20);
 const MAX_JPEG: usize = 2 << 20;
+
+/// How many pictures a second are kept of a video that is this long.
+fn rate(secs: u32, fps: u32) -> u32 {
+    if secs <= SHORT { RATE } else { fps.clamp(15, RATE) }
+}
 
 pub fn is_film(name: &str) -> bool {
     name.ends_with(".film")
@@ -78,9 +86,14 @@ impl Reel {
         (old.1 as u64 == start).then(|| Self { file: Mutex::new(f), index })
     }
 
+    /// How long it plays, in ms.
+    pub fn length(&self) -> u64 {
+        self.index[self.index.len() - 1].0 as u64
+    }
+
     /// Which picture belongs to this moment. Starts again at the end.
     pub fn at(&self, ms: u64) -> usize {
-        let ms = (ms % self.index[self.index.len() - 1].0 as u64) as u32;
+        let ms = (ms % self.length()) as u32;
         self.index.partition_point(|i| i.0 <= ms)
     }
 
@@ -106,6 +119,9 @@ pub struct Maker {
     path: PathBuf,
     index: Vec<(u32, u32)>,
     last: Vec<u8>,
+    room: u32,
+    /// The video was longer than what fits.
+    pub full: bool,
 }
 
 impl Maker {
@@ -114,7 +130,7 @@ impl Maker {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = store.dir.join("assets").join(format!("new-{}-{n}.part", std::process::id()));
         let out = BufWriter::new(File::create(&path).map_err(text)?);
-        Ok(Self { out, path, index: vec![], last: vec![] })
+        Ok(Self { out, path, index: vec![], last: vec![], room: ROOM, full: false })
     }
 
     /// Adds a picture that is shown until `end` (in ms). Says whether there is room for more.
@@ -125,15 +141,25 @@ impl Maker {
         }
         if jpeg == self.last {
             self.index.last_mut().unwrap().0 = end; // the same picture again takes no space
-            return Ok(end < SECONDS * 1000);
+            return Ok(true);
         }
         if jpeg.len() > MAX_JPEG || !jpeg.starts_with(&[0xff, 0xd8]) {
             return Err("This video can't be read".into());
         }
+        if jpeg.len() as u32 > self.room - at || self.index.len() >= MAX {
+            self.full = true;
+            return Ok(false);
+        }
         self.out.write_all(&jpeg).map_err(text)?;
         self.index.push((end, at + jpeg.len() as u32));
         self.last = jpeg;
-        Ok(end < SECONDS * 1000 && self.index.len() < MAX)
+        Ok(true)
+    }
+
+    /// What to tell the user if not everything fit.
+    pub fn note(&self) -> Option<String> {
+        let min = self.index.last()?.0 / 60_000;
+        self.full.then(|| format!("This video is too big, so only its first {min} minutes were kept. Choose fewer FPS and add it again to keep more."))
     }
 
     pub fn finish(mut self, store: &Store) -> Res<String> {
@@ -156,14 +182,28 @@ impl Drop for Maker {
     }
 }
 
-/// A film from any video file, with FFmpeg. `None` if FFmpeg isn't installed.
-pub fn from_video(store: &Store, path: &str, progress: impl Fn(u32)) -> Res<Option<String>> {
+/// Set to stop `from_video`.
+pub static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Length of a video in seconds, as FFmpeg tells it.
+fn seconds(info: &str) -> Option<u32> {
+    let t = info.split("Duration: ").nth(1)?.split([',', '.']).next()?;
+    t.split(':').try_fold(0, |n, p| Some(n * 60 + p.parse::<u32>().ok()?))
+}
+
+/// All of a video file, cut with FFmpeg, ready to be finished. `None` if FFmpeg isn't installed.
+/// `progress` gets how many seconds are done and how many there are (0 = unknown).
+pub fn from_video(store: &Store, path: &str, fps: u32, progress: impl Fn(u32, u32)) -> Res<Option<Maker>> {
+    let info = os::tool("ffmpeg").args(["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(path)
+        .stdin(Stdio::null()).stdout(Stdio::null()).output();
+    let all = info.ok().and_then(|o| seconds(&String::from_utf8_lossy(&o.stderr)));
+    let rate = rate(all.unwrap_or(u32::MAX), fps) as u64;
     let (w, h) = PANEL;
     let mut cmd: Command = os::tool("ffmpeg");
-    cmd.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-t"]).arg(SECONDS.to_string()).arg("-i").arg(path)
+    cmd.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"]).arg(path)
         .args(["-map", "0:v:0", "-vf"])
-        .arg(format!("fps={RATE},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,crop={w}:{h}"))
-        .args(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5", "-f", "image2pipe", "-"])
+        .arg(format!("fps={rate},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,crop={w}:{h}"))
+        .args(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", if rate == RATE as u64 && all.is_some_and(|a| a <= SHORT) { "5" } else { "7" }, "-f", "image2pipe", "-"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -175,12 +215,12 @@ pub fn from_video(store: &Store, path: &str, progress: impl Fn(u32)) -> Res<Opti
         let mut n = 0u64;
         split(BufReader::with_capacity(1 << 18, child.stdout.take().unwrap()), |jpeg| {
             n += 1;
-            if n % RATE as u64 == 0 {
-                progress((n / RATE as u64) as u32);
+            if n % rate == 0 {
+                progress((n / rate) as u32, all.unwrap_or(0));
             }
-            m.add((n * 1000 / RATE as u64) as u32, jpeg)
+            Ok(m.add((n * 1000 / rate) as u32, jpeg)? && !STOP.load(Relaxed))
         })?;
-        m.finish(store)
+        if m.index.is_empty() { Err("This video can't be read".into()) } else { Ok(m) }
     })();
     let _ = child.kill();
     let _ = child.wait();
@@ -288,6 +328,21 @@ pub mod tests {
     }
 
     #[test]
+    fn long_videos_are_kept_whole_while_there_is_room() {
+        assert_eq!([rate(60, 5), rate(120, 5), rate(121, 5), rate(9999, 24), rate(9999, 60)], [30, 30, 15, 24, 30]);
+        assert_eq!(seconds("x\n  Duration: 01:02:03.45, start: 0"), Some(3723));
+        assert_eq!(seconds("Duration: N/A, start"), None);
+        let s = store("long");
+        let mut m = Maker::new(&s).unwrap();
+        assert!(m.add(3_600_000, shade(1)).unwrap() && m.add(7_200_000, shade(2)).unwrap() && m.note().is_none());
+        m.room = m.index[1].1 + 10;
+        assert!(!m.add(7_300_000, shade(3)).unwrap());
+        assert!(m.note().unwrap().contains("first 120 minutes"));
+        let r = Reel::open(&s.asset(&m.finish(&s).unwrap()[5..]).unwrap()).unwrap();
+        assert_eq!((r.length(), r.at(7_199_999), r.at(7_200_000)), (7_200_000, 1, 0));
+    }
+
+    #[test]
     fn gifs_become_films() {
         let s = store("gif");
         let gif = |n: u8| {
@@ -312,7 +367,7 @@ pub mod tests {
         let s = store("bad");
         let p = s.dir.join("no.mp4");
         std::fs::write(&p, b"this is no video").unwrap();
-        assert!(!matches!(from_video(&s, p.to_str().unwrap(), |_| ()), Ok(Some(_))));
+        assert!(!matches!(from_video(&s, p.to_str().unwrap(), 15, |_, _| ()), Ok(Some(_))));
         assert_eq!(std::fs::read_dir(s.dir.join("assets")).unwrap().count(), 0);
     }
 

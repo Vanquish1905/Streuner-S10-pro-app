@@ -5,7 +5,7 @@
   import Icon from './ui/Icon.svelte';
   import Inspector from './ui/Inspector.svelte';
   import Library from './ui/Library.svelte';
-  import PictureField from './ui/PictureField.svelte';
+  import Backgrounds from './ui/Backgrounds.svelte';
   import Settings from './ui/Settings.svelte';
   import Templates from './ui/Templates.svelte';
 
@@ -57,7 +57,9 @@
   }
   async function exportProfile() {
     const path = await save({ defaultPath: `${profile().name}.s10profile`, filters: [{ name: 'S10 profile', extensions: ['s10profile'] }] });
-    if (path && (await call('export_profile', { id: S.profile, path })) !== undefined) toast('Profile exported', true);
+    const left = path ? await call<number>('export_profile', { id: S.profile, path }) : undefined;
+    if (left) toast(`Profile exported without ${left === 1 ? 'one video that is' : `${left} videos that are`} too big to share`, true);
+    else if (left === 0) toast('Profile exported', true);
   }
   async function importProfile() {
     const path = await open({ filters: [{ name: 'S10 profile', extensions: ['s10profile'] }] });
@@ -133,9 +135,9 @@
           <button class="ghost icon" title="Add a page" aria-label="Add a page" onclick={addPage}><Icon name="plus" size={16} /></button>
           <div class="pop">
             <button class="ghost icon" title="Page settings" aria-label="Page settings" onclick={() => (menu = menu === 'page' ? '' : 'page')}><Icon name="ellipsis" size={16} /></button>
-            {#if menu === 'page'}<div class="menu right">
+            {#if menu === 'page'}<div class="menu right tall">
               <label class="field"><span>Page name</span><input bind:value={now.name} /></label>
-              <div class="field"><span>Picture or video behind the whole page</span><PictureField video value={page().wallpaper} onset={(v) => (page().wallpaper = v)} /></div>
+              <div class="field"><span>Pictures and videos behind the keys</span><Backgrounds /></div>
               {#if page().parent || profile().pages.filter((p) => !p.parent).length > 1}<button class="danger" onclick={() => (sure === 'page' ? removePage() : (sure = 'page'))}>{sure === 'page' ? 'Click again to delete' : page().parent ? 'Delete folder' : 'Delete page'}</button>{/if}
             </div>{/if}
           </div>
@@ -153,7 +155,7 @@
       {#if S.making.video}<span class="film" {@attach (n: HTMLElement) => { const v = S.making?.video; if (v) n.replaceChildren(v); }}></span>{/if}
       <b>Reading your video…</b>
       <progress max={S.making.all || 60} value={S.making.at || undefined}></progress>
-      <span class="dim small">This happens only once. {S.making.cancel ? 'It takes as long as the video. Keep this window open.' : ''}</span>
+      <span class="dim small">This happens only once. {S.making.video ? 'Long videos take a while. Keep this window open.' : ''}</span>
       {#if S.making.cancel}<button onclick={S.making.cancel}>Cancel</button>{/if}
     </div></div>
   {/if}
@@ -178,6 +180,7 @@
   .state i { width: 9px; height: 9px; border-radius: 50%; background: var(--red); }
   .state.good i { background: var(--green); }
   .banner { display: flex; align-items: center; gap: 12px; background: color-mix(in srgb, var(--yellow) 16%, transparent); border-radius: 12px; padding: 10px 14px; width: min(100%, 640px); }
+  .tall { max-height: calc(100vh - 210px); overflow-y: auto; }
   .making { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: rgb(0 0 0 / 0.55); }
   .making > div { display: flex; flex-direction: column; gap: 10px; width: 340px; padding: 18px; background: var(--side); border: 1px solid var(--line); border-radius: 14px; }
   .film :global(video) { width: 100%; aspect-ratio: 5 / 3; object-fit: cover; border-radius: 8px; background: #000; }
