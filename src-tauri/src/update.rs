@@ -27,8 +27,13 @@ pub struct Update {
     sha256: String,
 }
 
+/// Without the "v" in front, also when typed as "v.1.2.3" or "V 1.2.3".
+fn plain(tag: &str) -> &str {
+    tag.trim_start_matches(['v', 'V', '.', ' '])
+}
+
 fn numbers(v: &str) -> Option<[u64; 3]> {
-    let v = v.trim_start_matches('v').split(['-', '+']).next()?;
+    let v = plain(v).split(['-', '+']).next()?;
     let mut it = v.split('.').map(|n| n.parse().ok());
     Some([it.next()??, it.next()??, it.next()??])
 }
@@ -64,7 +69,7 @@ fn pick(release: &Value, current: &str, suffix: &str) -> Result<Option<Update>, 
         return Err("The new version has an invalid file name".into());
     }
     Ok(Some(Update {
-        version: tag.trim_start_matches('v').into(),
+        version: plain(tag).into(),
         notes: text(&release["body"]),
         size: asset["size"].as_u64().unwrap_or(0),
         url: text(&asset["url"]),
@@ -181,6 +186,7 @@ mod tests {
         assert_eq!((u.version.as_str(), u.sha256.as_str()), ("0.10.0", "ab"));
         assert!(pick(&release("v2.0.0"), "0.1.0", "-setup.exe").is_err(), "no checksum");
         assert!(pick(&release("v2.0.0"), "0.1.0", ".rpm").is_err());
+        assert_eq!(pick(&release("v.0.6.0"), "0.5.0", ".deb").unwrap().unwrap().version, "0.6.0");
         assert!(pick(&release("nightly"), "0.1.0", ".deb").is_err());
     }
 
