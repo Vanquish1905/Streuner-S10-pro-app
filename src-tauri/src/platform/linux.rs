@@ -797,6 +797,17 @@ pub fn app_names(id: &str) -> Vec<String> {
     v
 }
 
+pub fn open_private(url: &str) -> Res {
+    let id = output("xdg-settings", &["get", "default-web-browser"])?;
+    let text = find_desktop(id.trim()).ok_or("No standard browser is set")?;
+    let mut argv = parse_exec(parse_desktop(&text).get("Exec").ok_or("The browser has no start command")?);
+    argv.retain(|a| !a.starts_with("@@"));
+    let flag = private_flag(&format!("{} {}", id, argv.join(" "))).ok_or(NO_PRIVATE)?;
+    let mut c = command(argv.first().ok_or("The browser has no start command")?);
+    c.args(&argv[1..]).arg(flag).arg(url);
+    spawn(c)
+}
+
 pub fn browser() -> Vec<String> {
     output("xdg-settings", &["get", "default-web-browser"]).map(|s| app_names(s.trim())).unwrap_or_default()
 }

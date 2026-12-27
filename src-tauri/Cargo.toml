@@ -1,6 +1,6 @@
 [package]
 name = "s10-studio"
-version = "0.6.1"
+version = "0.7.0"
 authors = ["Vanquish1905 <187985902+Vanquish1905@users.noreply.github.com>"]
 description = "Fast, friendly control software for the Streonor S10 Pro"
 license = "GPL-3.0-only"
@@ -29,7 +29,8 @@ tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
-ureq = { version = "3", features = ["json"] }
+zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+ureq = { version = "3", features = ["json", "platform-verifier"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13"

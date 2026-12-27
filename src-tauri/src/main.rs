@@ -17,6 +17,8 @@ mod platform;
 mod protocol;
 mod render;
 mod sound;
+mod stream;
+mod tools;
 mod update;
 mod web;
 
@@ -187,7 +189,10 @@ fn use_app_icon(hub: Hubs, id: String) -> Res<String> {
 
 #[tauri::command(async)]
 fn use_favicon(hub: Hubs, url: String) -> Res<String> {
-    add_picture(&hub, &web::favicon(&url)?, "png")
+    match web::favicon(&url) {
+        Ok(png) => add_picture(&hub, &png, "png"),
+        Err(e) => web::brand(&url).ok_or(e),
+    }
 }
 
 fn add_picture(hub: &Hub, data: &[u8], ext: &str) -> Res<String> {
@@ -229,9 +234,21 @@ fn import_picture(hub: Hubs, path: Option<String>, data: Option<String>, moving:
 /// Whether videos can be read without the window's help.
 #[tauri::command(async)]
 fn has_ffmpeg() -> bool {
-    use std::process::Stdio;
-    platform::tool("ffmpeg").arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .status().is_ok_and(|s| s.success())
+    tools::has("ffmpeg")
+}
+
+/// The full address of a video on a website, and how many MB of helper programs it still needs.
+#[tauri::command(async)]
+fn check_stream(url: String) -> Res<(String, u32)> {
+    let url = web::normalize(&url)?;
+    let mb = tools::missing(&url).iter().map(|t| t.mb).sum();
+    Ok((url, mb))
+}
+
+#[tauri::command(async)]
+fn get_stream_tools(hub: Hubs, url: String) -> Res<bool> {
+    tools::install(&tools::missing(&url), |at, all| hub.event("video_progress", json!([at, all])))?;
+    Ok(true)
 }
 
 #[tauri::command(async)]
@@ -484,6 +501,7 @@ fn quit(app: &AppHandle) {
 fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
     let store = Store::new(dir)?;
     update::clean(&store.dir);
+    tools::init(&store.dir);
     let cfg = store.load();
     store.sweep_assets(&cfg);
     let (tx, rx) = channel();
@@ -590,7 +608,7 @@ fn main() {
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
             start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
-            use_favicon, import_picture, has_ffmpeg, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
+            use_favicon, import_picture, has_ffmpeg, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
         ])

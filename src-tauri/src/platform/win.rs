@@ -612,6 +612,22 @@ pub fn app_names(id: &str) -> Vec<String> {
     file.strip_suffix(".exe").map(|n| vec![n.to_string()]).unwrap_or_default()
 }
 
+/// The program that opens web addresses.
+fn browser_file() -> Res<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let r = unsafe { AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_EXECUTABLE, &HSTRING::from("https"), PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut len) };
+    r.ok().map_err(|_| "No standard browser is set")?;
+    Ok(String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]))
+}
+
+pub fn open_private(url: &str) -> Res {
+    let file = browser_file()?;
+    let name = file.rsplit('\\').next().unwrap_or("");
+    let flag = private_flag(name).ok_or(NO_PRIVATE)?;
+    Command::new(&file).arg(flag).arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Browsers bring themselves to the front here once they are allowed to.
 pub fn browser() -> Vec<String> {
     vec![]
@@ -1014,6 +1030,7 @@ mod tests {
         assert_eq!(app_names("{6D80}\\Some App\\Tool.exe"), ["tool"]);
         allow_front();
         let _ = (windows(), front_window());
+        eprintln!("browser: {:?}", browser_file());
         assert!(vpn_device().is_none() && proton_window().is_none());
         keep_awake(true).unwrap();
         keep_awake(false).unwrap();

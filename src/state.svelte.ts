@@ -59,7 +59,9 @@ export const S = $state({
   pressed: '' as string,
   inputs: [] as string[],
   /** A video that is being read. */
-  making: null as null | { at: number; all: number; video?: HTMLVideoElement; cancel?: () => void },
+  /** What the running website video says, e.g. that it is loading. */
+  stream: '',
+  making: null as null | { title?: string; at: number; all: number; video?: HTMLVideoElement; cancel?: () => void },
   /** Pictures a second the deck really shows, or -1. */
   videoFps: -1,
   drag: null as null | { kind?: string; from?: Sel },
@@ -319,6 +321,7 @@ export async function boot() {
   const on = <T>(name: string, f: (v: T) => void) => listen<T>(name, (e) => f(e.payload));
   let quiet: ReturnType<typeof setTimeout>;
   on<number>('video_fps', (n) => { S.videoFps = n; clearTimeout(quiet); quiet = setTimeout(() => (S.videoFps = -1), 2500); });
+  on<{ text: string }>('stream', (e) => (S.stream = e.text));
   on<[number, number]>('video_progress', ([at, all]) => { if (S.making) Object.assign(S.making, { at, all }); });
   await Promise.all([
     on<{ i: number; src: string }>('tile', (t) => (S.tiles[t.i] = t.src)),

@@ -59,6 +59,8 @@ pub enum Msg {
     Config,
     /// Something shown on a key changed.
     Refresh,
+    /// A stream shows its first picture.
+    Jump,
     /// Page, brightness and similar actions that only the engine can do.
     Deck(Action, Origin),
     Failed(Origin),

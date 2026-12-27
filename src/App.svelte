@@ -153,7 +153,7 @@
   {#if S.making}
     <div class="making"><div role="dialog" aria-label="Reading the video">
       {#if S.making.video}<span class="film" {@attach (n: HTMLElement) => { const v = S.making?.video; if (v) n.replaceChildren(v); }}></span>{/if}
-      <b>Reading your video…</b>
+      <b>{S.making.title ?? 'Reading your video…'}</b>
       <progress max={S.making.all || 60} value={S.making.at || undefined}></progress>
       <span class="dim small">This happens only once. {S.making.video ? 'Long videos take a while. Keep this window open.' : ''}</span>
       {#if S.making.cancel}<button onclick={S.making.cancel}>Cancel</button>{/if}

@@ -17,7 +17,7 @@ use crate::{
     actions,
     config::{Action, Config, Dial, Page, Tile},
     device::Out,
-    feeds, film::is_film, meters,
+    feeds, film::is_film, stream::{self, is_stream}, meters,
     hub::{Msg, Shared, Status},
     platform as os,
     protocol::{self as proto, Input, KEYS, STRIP, TILES},
@@ -101,10 +101,15 @@ pub struct Engine {
     /// Since when moving pictures run, and whether one is visible.
     film: (Instant, bool),
     video: Video,
+    stream: stream::Player,
     /// Which background of a page is shown, by page.
     chosen: HashMap<String, usize>,
     /// The part of a focus timer that was last announced.
     parts: HashMap<String, usize>,
+}
+
+fn moves(picture: &str) -> bool {
+    is_film(picture) || is_stream(picture)
 }
 
 /// The video behind the keys.
@@ -116,6 +121,9 @@ struct Video {
     /// The moment the deck shows, and the one the window shows, in ms.
     at: u64,
     gui_at: u64,
+    /// The same for streams, which count their pictures.
+    seq: u64,
+    gui_seq: u64,
     gui_next: Instant,
     /// The deck is still busy with the last picture.
     busy: Arc<AtomicBool>,
@@ -130,7 +138,7 @@ impl Video {
         let now = Instant::now();
         Video {
             clock: Watch { since: Some(now), ..Default::default() },
-            next: now, on: false, at: 0, gui_at: 0, gui_next: now, busy: Default::default(), sent: now, count: 0, jump: false,
+            next: now, on: false, at: 0, gui_at: 0, seq: 0, gui_seq: 0, gui_next: now, busy: Default::default(), sent: now, count: 0, jump: false,
         }
     }
 
@@ -162,7 +170,7 @@ impl Engine {
             held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), order: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
             flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
-            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false), video: Video::new(), chosen: HashMap::new(), parts: HashMap::new(),
+            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false), video: Video::new(), stream: Default::default(), chosen: HashMap::new(), parts: HashMap::new(),
         };
         e.page = e.first_page();
         e
@@ -305,6 +313,7 @@ impl Engine {
                 self.tell_position();
             }
             Msg::Refresh => {}
+            Msg::Jump => self.video.jump = true,
             Msg::Stale(prefix) => self.due.retain(|k, _| !k.starts_with(prefix)),
             Msg::Deck(a, origin) => self.deck_action(&a, &origin),
             Msg::Failed(origin) => {
@@ -393,7 +402,7 @@ impl Engine {
                 self.raw(vec![proto::disconnect()]);
                 self.detached = true;
             }
-            "picture" if self.cfg.settings.seamless && !is_film(picture) => {
+            "picture" if self.cfg.settings.seamless && !moves(picture) => {
                 if let Some(p) = self.hub.renderer.panel(picture) {
                     self.raw(vec![proto::clear_all(), proto::flush()]);
                     self.raw(proto::background(&render::encode(&p, 200_000)));
@@ -405,7 +414,7 @@ impl Engine {
 
     fn leave(&mut self) {
         if let Some(o) = self.overlay.take() {
-            if self.cfg.settings.seamless && self.screen(o).0 == "picture" && !is_film(self.screen(o).1) {
+            if self.cfg.settings.seamless && self.screen(o).0 == "picture" && !moves(self.screen(o).1) {
                 self.raw(vec![proto::clear_background()]);
             }
             self.last_input = Instant::now();
@@ -417,6 +426,7 @@ impl Engine {
 
     fn tick(&mut self) {
         self.ticks += 1;
+        self.stream.check_fps(&self.hub, self.cfg.settings.video_fps);
         if self.video.on {
             self.hub.event("video_fps", json!(std::mem::take(&mut self.video.count)));
         }
@@ -764,7 +774,7 @@ impl Engine {
             "deck.video" => match a.str("mode") {
                 "restart" => self.play_from(Duration::ZERO, true),
                 m @ ("forward" | "back") => {
-                    if let Some((at, all)) = self.position() {
+                    if let Some((at, Some(all))) = self.position() {
                         let step = Duration::from_secs_f64(a.num("step", 10.0).clamp(0.0, 86400.0));
                         let to = if m == "back" { at.saturating_sub(step) } else { at + step };
                         self.play_from(if to < all { to } else { Duration::ZERO }, self.video.clock.since.is_some());
@@ -1035,15 +1045,24 @@ impl Engine {
         all.get(i % all.len().max(1)).map(|s| s.to_string()).unwrap_or_default()
     }
 
-    /// Where the video is, and how long it is.
-    fn position(&self) -> Option<(Duration, Duration)> {
-        let covered = self.overlay.map(|o| self.screen(o)).filter(|s| s.0 == "picture" && is_film(s.1));
-        let name = covered.map_or_else(|| self.background(), |s| s.1.to_string());
+    /// The video that can be seen, on the lock screen or behind the keys.
+    fn moving(&self) -> String {
+        let covered = self.overlay.map(|o| self.screen(o)).filter(|s| s.0 == "picture" && moves(s.1));
+        covered.map_or_else(|| self.background(), |s| s.1.to_string())
+    }
+
+    /// Where the video is, and how long it is. Live streams have no length.
+    fn position(&self) -> Option<(Duration, Option<Duration>)> {
+        let name = self.moving();
+        if is_stream(&name) {
+            return self.stream.position(&name);
+        }
         let all = self.hub.renderer.length(&name).filter(|_| is_film(&name))?;
-        Some((Duration::from_millis(self.video.clock.elapsed().as_millis() as u64 % all), Duration::from_millis(all)))
+        Some((Duration::from_millis(self.video.clock.elapsed().as_millis() as u64 % all), Some(Duration::from_millis(all))))
     }
 
     fn play_from(&mut self, at: Duration, runs: bool) {
+        self.stream.seek(&self.moving(), at);
         self.video.clock = Watch { done: at, since: runs.then(Instant::now), ..Default::default() };
         self.video.jump = true;
     }
@@ -1059,7 +1078,7 @@ impl Engine {
             let v = self.brightness as f32 / 100.0;
             Live { big: Some(format!("{}%", self.brightness)), bar: Some(v), ..Default::default() }
         } else if let ("deck.video", Some((at, all))) = (shown, self.position()) {
-            Live { big: Some(clock(at)), bar: Some(at.as_secs_f32() / all.as_secs_f32()), ..Default::default() }
+            Live { big: Some(all.map_or("Live".into(), |_| clock(at))), bar: all.map(|all| at.as_secs_f32() / all.as_secs_f32()), ..Default::default() }
         } else if shown == "deck.background" {
             let n = self.page().backgrounds().len();
             let i = self.chosen.get(&self.page).map_or(0, |i| i % n.max(1));
@@ -1137,11 +1156,16 @@ impl Engine {
         // Keeps the rhythm, but never tries to catch up.
         self.video.next = if now - self.video.next < step { self.video.next + step } else { now + step };
         self.video.at = self.video.clock.elapsed().as_millis() as u64;
-        self.video.count += 1;
+        let seq = self.stream.seq();
+        if seq == 0 || seq != self.video.seq {
+            self.video.count += 1;
+        }
+        self.video.seq = seq;
         // The window doesn't need more than ten.
         if now >= self.video.gui_next {
             self.video.gui_next = now + Duration::from_millis(95);
             self.video.gui_at = self.video.at;
+            self.video.gui_seq = seq;
         }
     }
 
@@ -1150,14 +1174,16 @@ impl Engine {
         self.flash.retain(|_, f| f.0.elapsed() < Duration::from_millis(1300));
         let gui = self.hub.gui.load(Ordering::Relaxed);
         let mode = self.overlay.map(|o| self.screen(o).0.to_string());
-        let seamless = self.cfg.settings.seamless && mode.as_deref() == Some("picture") && !self.overlay.is_some_and(|o| is_film(self.screen(o).1));
+        let seamless = self.cfg.settings.seamless && mode.as_deref() == Some("picture") && !self.overlay.is_some_and(|o| moves(self.screen(o).1));
         // "none" keeps showing the normal keys, e.g. locked without a lock picture.
         let covered = mode.as_deref().is_some_and(|m| m != "none");
         let deck = self.connected && !self.detached && !seamless && mode.as_deref() != Some("off");
         self.film.1 = false;
         let was_on = std::mem::take(&mut self.video.on);
         let mut drew = false;
+        let mut wanted: Option<String> = None;
         if !deck && !gui {
+            self.stream.want(&self.hub, None, false);
             return;
         }
         let st = self.hub.status.lock().unwrap().clone();
@@ -1165,8 +1191,15 @@ impl Engine {
             let mut normal = self.compose(i, &st);
             self.film.1 |= normal.2.frame.is_some() && (gui || !covered);
             let mut shown = if covered { self.compose_overlay(i, self.overlay.unwrap()) } else { normal.clone() };
-            for (x, at, seen) in [(&mut shown, self.video.at, deck), (&mut normal, self.video.gui_at, gui)] {
-                if is_film(&x.1) {
+            for (x, at, seq, seen) in [(&mut shown, self.video.at, self.video.seq, deck), (&mut normal, self.video.gui_at, self.video.gui_seq, gui)] {
+                if is_stream(&x.1) {
+                    if seen && wanted.is_none() {
+                        wanted = Some(x.1.clone());
+                    }
+                    let ready = self.stream.picture(&x.1).is_some();
+                    self.video.on |= seen && ready;
+                    x.1 = if ready { format!("live#{seq}~{}", self.cfg.settings.video_dim) } else { String::new() };
+                } else if is_film(&x.1) {
                     let now = self.hub.renderer.moment(&x.1, at);
                     self.video.on |= seen && now.is_some();
                     x.1 = now.map(|m| format!("{m}~{}", self.cfg.settings.video_dim)).unwrap_or_default();
@@ -1200,6 +1233,7 @@ impl Engine {
                 self.gui[i] = hn;
             }
         }
+        self.stream.want(&self.hub, wanted.as_deref(), self.video.clock.since.is_none());
         if self.video.on && !was_on {
             self.video.next = Instant::now();
         }

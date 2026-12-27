@@ -30,7 +30,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
   shows its value on the strip above it
 - **Ready-made profiles**: open the profile menu and choose **Ready-made profiles**
 - **Apps**: finds every app on the PC, suggests some, and is searchable. Opened programs come to the front. The key gets the app's own icon and name
-- **Websites**: the key gets the site's logo. You can always choose another icon
+- **Websites**: open normally or in a private window. The key gets the site's logo. You can always choose another icon
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
 - **Pictures for the whole deck**: startup screen, PC locked, deck not in use, and behind the keys of any page
 - **Background videos**: a video or GIF behind the keys, on the lock screen or when the deck isn't in use, with the FPS you set
@@ -106,7 +106,14 @@ Click **… > Picture or video behind the whole page** above the deck and choose
 playing it needs little power. Set the **pictures per second** (FPS) from 1 to 30 and how dark it is behind keys right below
 it; the app shows how many pictures your deck really manages. Videos play without sound, in full
 length, and start over at the end. Videos over 2 minutes are kept with the FPS set when you add them (at least 15),
-because they need space: roughly 25 to 40 MB per minute at 15 FPS. A page can have several backgrounds. The knob setup
+because they need space: roughly 25 to 40 MB per minute at 15 FPS. A page can have several backgrounds.
+
+Paste a link to play a video or live stream **straight from a website**, such as YouTube or Twitch, or any page or file
+address [yt-dlp](https://github.com/yt-dlp/yt-dlp) understands. The app offers to download what it needs for that (yt-dlp, FFmpeg and, for YouTube,
+Deno; checksums are verified). Nothing is stored, and it only loads while you can see it. Sites with copy protection
+(DRM), such as Netflix, can't be shown.
+
+ The knob setup
 **Background video** jumps back and forth in the video, pauses it when pressed, and goes to the next or previous
 background when turned while held down.
 
@@ -165,6 +172,7 @@ writes, but the manufacturer warns that a failed write can damage a deck. The ot
 - Linux on Wayland: programs opened with a key may still start behind other windows, because only the desktop decides that there.
 - Linux on Wayland: the app can't read the mouse position there, so enter points yourself.
 - The brush drag for Photoshop works on Windows only. GPU load works with NVIDIA cards, and on Linux also with AMD.
+- If a website doesn't hand out its logo, DuckDuckGo's and then Google's logo service is asked for it. Only the site's name is sent.
 - The weather tile asks open-meteo.com for the place you enter. Nothing is sent if you don't use it.
 - Moving GIFs as key icons run with up to 10 pictures a second and 120 pictures.
 - How many pictures a second of a background video a real S10 Pro shows is not known yet. It skips pictures it can't keep up with.

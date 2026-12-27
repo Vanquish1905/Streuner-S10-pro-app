@@ -13,8 +13,9 @@ use std::{
 
 use crate::{
     config::Store,
-    platform::{self as os, Res},
+    platform::Res,
     protocol::PANEL,
+    tools,
 };
 
 const MAGIC: &[u8; 8] = b"S10FILM1";
@@ -106,10 +107,13 @@ impl Reel {
             f.seek(SeekFrom::Start(from as u64)).ok()?;
             f.read_exact(&mut data).ok()?;
         }
-        let r = image::ImageReader::with_format(std::io::Cursor::new(&data), image::ImageFormat::Jpeg);
-        let img = r.decode().ok()?;
-        ((img.width(), img.height()) == PANEL).then(|| img.into_rgba8())
+        decode(&data)
     }
+}
+
+pub fn decode(jpeg: &[u8]) -> Option<RgbaImage> {
+    let img = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg).decode().ok()?;
+    ((img.width(), img.height()) == PANEL).then(|| img.into_rgba8())
 }
 
 // ---------------------------------------------------------------- making
@@ -186,7 +190,7 @@ impl Drop for Maker {
 pub static STOP: AtomicBool = AtomicBool::new(false);
 
 /// Length of a video in seconds, as FFmpeg tells it.
-fn seconds(info: &str) -> Option<u32> {
+pub fn seconds(info: &str) -> Option<u32> {
     let t = info.split("Duration: ").nth(1)?.split([',', '.']).next()?;
     t.split(':').try_fold(0, |n, p| Some(n * 60 + p.parse::<u32>().ok()?))
 }
@@ -194,12 +198,12 @@ fn seconds(info: &str) -> Option<u32> {
 /// All of a video file, cut with FFmpeg, ready to be finished. `None` if FFmpeg isn't installed.
 /// `progress` gets how many seconds are done and how many there are (0 = unknown).
 pub fn from_video(store: &Store, path: &str, fps: u32, progress: impl Fn(u32, u32)) -> Res<Option<Maker>> {
-    let info = os::tool("ffmpeg").args(["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(path)
+    let info = tools::command("ffmpeg").args(["-nostdin", "-hide_banner", "-protocol_whitelist", "file", "-i"]).arg(path)
         .stdin(Stdio::null()).stdout(Stdio::null()).output();
     let all = info.ok().and_then(|o| seconds(&String::from_utf8_lossy(&o.stderr)));
     let rate = rate(all.unwrap_or(u32::MAX), fps) as u64;
     let (w, h) = PANEL;
-    let mut cmd: Command = os::tool("ffmpeg");
+    let mut cmd: Command = tools::command("ffmpeg");
     cmd.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"]).arg(path)
         .args(["-map", "0:v:0", "-vf"])
         .arg(format!("fps={rate},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,crop={w}:{h}"))
@@ -228,7 +232,7 @@ pub fn from_video(store: &Store, path: &str, fps: u32, progress: impl Fn(u32, u3
 }
 
 /// Finds the pictures in a stream of JPEGs. Inside a picture, FF is never followed by D9.
-fn split(mut r: impl Read, mut f: impl FnMut(Vec<u8>) -> Res<bool>) -> Res {
+pub fn split(mut r: impl Read, mut f: impl FnMut(Vec<u8>) -> Res<bool>) -> Res {
     let (mut cur, mut buf) = (Vec::new(), [0u8; 1 << 16]);
     loop {
         let n = r.read(&mut buf).map_err(text)?;

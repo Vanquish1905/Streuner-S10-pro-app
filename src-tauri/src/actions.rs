@@ -184,7 +184,8 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         }
         "web.open" => {
             let url = crate::web::normalize(a.str("url"))?;
-            os::in_front(os::browser(), || os::open(&url))
+            let private = a.p.get("private").and_then(|v| v.as_bool()).unwrap_or(false);
+            os::in_front(os::browser(), || if private { os::open_private(&url) } else { os::open(&url) })
         }
         "file.open" => {
             let path = need(a, "path", "a file")?;

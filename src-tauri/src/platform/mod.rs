@@ -106,6 +106,21 @@ pub fn mouse_click(button: &str) -> Res {
     Ok(())
 }
 
+/// How a browser is told to open a private window. `name` is its file or start command.
+fn private_flag(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+    [
+        (&["msedge", "microsoft-edge", "microsoft.edge"][..], "--inprivate"),
+        (&["firefox", "librewolf", "waterfox", "floorp", "zen", "palemoon", "mullvad", "icecat"], "-private-window"),
+        (&["chrome", "chromium", "brave", "vivaldi", "thorium", "helium", "yandex", "ungoogled"], "--incognito"),
+        (&["opera"], "--private"),
+        (&["epiphany"], "--incognito-mode"),
+        (&["falkon"], "--private-browsing"),
+    ].into_iter().find(|b| b.0.iter().any(|n| name.contains(n))).map(|b| b.1)
+}
+
+const NO_PRIVATE: &str = "Your standard browser can't be told to open a private window. This works with Chrome, Edge, Firefox, Brave, Opera, Vivaldi and similar browsers.";
+
 /// A window: its number and what its program is called, lower case.
 pub type Window = (u64, Vec<String>);
 
@@ -227,6 +242,16 @@ pub fn rank(mut apps: Vec<App>, running: &std::collections::HashSet<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsers_with_private_windows() {
+        let f = |n| private_flag(n);
+        assert_eq!(f("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"), Some("--incognito"));
+        assert_eq!(f("msedge.exe"), Some("--inprivate"));
+        assert_eq!(f("/usr/bin/flatpak run --command=firefox org.mozilla.firefox"), Some("-private-window"));
+        assert_eq!(f("opera.exe"), Some("--private"));
+        assert_eq!(f("notepad.exe"), None);
+    }
 
     #[test]
     fn the_right_window_comes_to_the_front() {

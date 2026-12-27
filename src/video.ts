@@ -36,6 +36,23 @@ export async function choose(videos: boolean): Promise<string | undefined> {
   return r ?? undefined;
 }
 
+export const isLink = (name: string) => name.startsWith('url:');
+export const site = (name: string) => { try { return new URL(name.slice(4)).hostname.replace(/^www\./, ''); } catch { return name.slice(4); } };
+
+/** Checks a pasted link. Gives back the background's name, or how much has to be downloaded first. */
+export async function link(url: string): Promise<{ name?: string; mb?: number } | undefined> {
+  const r = await call<[string, number]>('check_stream', { url });
+  return r && (r[1] ? { mb: r[1] } : { name: `url:${r[0]}` });
+}
+
+export async function getTools(url: string): Promise<boolean> {
+  S.making = { title: 'Getting the video helpers…', at: 0, all: 0 };
+  const ok = await call<boolean>('get_stream_tools', { url });
+  S.making = null;
+  if (ok) prepare();
+  return !!ok;
+}
+
 /** Reads a chosen or dropped file. */
 export async function take(f: File, videos: boolean): Promise<string | undefined> {
   if (!f.type.startsWith('video/') && !isVideo(f.name)) return call('import_picture', { data: await toBase64(f), moving: videos });

@@ -206,6 +206,8 @@ pub struct Renderer {
     films: Mutex<HashMap<String, Film>>,
     /// Rings, graphs and the like, which stay the same for many pictures of a video.
     drawn: Mutex<HashMap<String, Option<Arc<RgbaImage>>>>,
+    /// What a video from a website shows right now.
+    live: Mutex<Option<Arc<RgbaImage>>>,
     reels: Mutex<HashMap<String, crate::film::Open>>,
     /// The last pictures of videos, because all tiles need the same one.
     shots: Mutex<Vec<(String, Arc<RgbaImage>)>>,
@@ -218,7 +220,7 @@ pub const FRAME: u64 = 100;
 
 impl Renderer {
     pub fn new(store: Store) -> Self {
-        Self { store, cache: Default::default(), panels: Default::default(), films: Default::default(), drawn: Default::default(), reels: Default::default(), shots: Default::default() }
+        Self { store, cache: Default::default(), panels: Default::default(), films: Default::default(), drawn: Default::default(), live: Default::default(), reels: Default::default(), shots: Default::default() }
     }
 
     /// `size` is the box the icon has to fit in.
@@ -261,6 +263,9 @@ impl Renderer {
     /// A picture cropped to fill the whole 800x480 panel.
     pub fn panel(&self, name: &str) -> Option<Arc<RgbaImage>> {
         let name = name.split('~').next()?;
+        if name.starts_with("live#") {
+            return self.live.lock().unwrap().clone();
+        }
         let file = name.strip_prefix("file:")?;
         let (film, n) = file.split_once('#').unwrap_or((file, "0"));
         if crate::film::is_film(film) {
@@ -315,6 +320,10 @@ impl Renderer {
     pub fn moment(&self, name: &str, ms: u64) -> Option<String> {
         let r = self.reel(name.strip_prefix("file:")?)?;
         Some(format!("{name}#{}", r.at(ms)))
+    }
+
+    pub fn show_live(&self, img: Option<Arc<RgbaImage>>) {
+        *self.live.lock().unwrap() = img;
     }
 
     /// How long a video plays, in ms.
