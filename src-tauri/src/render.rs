@@ -21,7 +21,7 @@ static FONT: LazyLock<FontRef<'static>> = LazyLock::new(|| {
 });
 
 pub static ICONS_GZ: &[u8] = include_bytes!("../assets/icons.json.gz");
-static ICONS: LazyLock<HashMap<String, (String, String)>> = LazyLock::new(|| {
+pub static ICONS: LazyLock<HashMap<String, (String, String)>> = LazyLock::new(|| {
     serde_json::from_str(&icons_json()).expect("bundled icons")
 });
 
@@ -204,6 +204,11 @@ pub struct Renderer {
     panels: Mutex<HashMap<String, Option<Arc<RgbaImage>>>>,
     /// Moving pictures: when each frame ends (in ms) and what it looks like. Empty while loading or if it doesn't move.
     films: Mutex<HashMap<String, Film>>,
+    /// Rings, graphs and the like, which stay the same for many pictures of a video.
+    drawn: Mutex<HashMap<String, Option<Arc<RgbaImage>>>>,
+    reels: Mutex<HashMap<String, crate::film::Open>>,
+    /// The last pictures of videos, because all tiles need the same one.
+    shots: Mutex<Vec<(String, Arc<RgbaImage>)>>,
 }
 
 type Film = Arc<Vec<(u64, RgbaImage)>>;
@@ -213,7 +218,7 @@ pub const FRAME: u64 = 100;
 
 impl Renderer {
     pub fn new(store: Store) -> Self {
-        Self { store, cache: Default::default(), panels: Default::default(), films: Default::default() }
+        Self { store, cache: Default::default(), panels: Default::default(), films: Default::default(), drawn: Default::default(), reels: Default::default(), shots: Default::default() }
     }
 
     /// `size` is the box the icon has to fit in.
@@ -255,7 +260,12 @@ impl Renderer {
 
     /// A picture cropped to fill the whole 800x480 panel.
     pub fn panel(&self, name: &str) -> Option<Arc<RgbaImage>> {
+        let name = name.split('~').next()?;
         let file = name.strip_prefix("file:")?;
+        let (film, n) = file.split_once('#').unwrap_or((file, "0"));
+        if crate::film::is_film(film) {
+            return self.shot(name, film, n.parse().ok()?);
+        }
         let mut c = self.panels.lock().unwrap();
         if let Some(hit) = c.get(name) {
             return hit.clone();
@@ -270,6 +280,41 @@ impl Renderer {
             .map(|i| Arc::new(cover(&i, PANEL.0, PANEL.1)));
         c.insert(name.into(), img.clone());
         img
+    }
+
+    fn drawing(&self, s: String, size: u32) -> Option<Arc<RgbaImage>> {
+        let mut d = self.drawn.lock().unwrap();
+        if d.len() > 40 {
+            d.clear();
+        }
+        d.entry(s).or_insert_with_key(|s| svg(s.as_bytes(), size).map(Arc::new)).clone()
+    }
+
+    fn reel(&self, file: &str) -> crate::film::Open {
+        let mut r = self.reels.lock().unwrap();
+        if r.len() > 8 {
+            r.clear();
+        }
+        r.entry(file.into()).or_insert_with(|| self.store.asset(file).and_then(|p| crate::film::Reel::open(&p)).map(Arc::new)).clone()
+    }
+
+    fn shot(&self, name: &str, file: &str, n: usize) -> Option<Arc<RgbaImage>> {
+        let mut s = self.shots.lock().unwrap();
+        if let Some(hit) = s.iter().find(|x| x.0 == name) {
+            return Some(hit.1.clone());
+        }
+        let img = Arc::new(self.reel(file)?.picture(n)?);
+        if s.len() >= 2 {
+            s.remove(0);
+        }
+        s.push((name.into(), img.clone()));
+        Some(img)
+    }
+
+    /// The name of the picture a video shows after `ms`, for `panel`.
+    pub fn moment(&self, name: &str, ms: u64) -> Option<String> {
+        let r = self.reel(name.strip_prefix("file:")?)?;
+        Some(format!("{name}#{}", r.at(ms)))
     }
 
     /// Whether this picture still has to be loaded with `load_film`.
@@ -332,6 +377,8 @@ impl Renderer {
 
     pub fn forget_pictures(&self) {
         self.films.lock().unwrap().clear();
+        self.reels.lock().unwrap().clear();
+        self.shots.lock().unwrap().clear();
         self.cache.lock().unwrap().clear();
         self.panels.lock().unwrap().clear();
     }
@@ -345,6 +392,9 @@ impl Renderer {
             imageops::replace(&mut img, &*imageops::crop_imm(&**p, x, y, w, h), 0, 0);
         }
         let Some(t) = tile else { return img };
+        if let Some(dim) = wallpaper.split_once('~').and_then(|x| x.1.parse::<u32>().ok()).filter(|d| (1..=100).contains(d)) {
+            img.pixels_mut().for_each(|p| (0..3).for_each(|i| p.0[i] = (p.0[i] as u32 * (100 - dim) / 100) as u8));
+        }
         // With a wallpaper the key color would hide the picture, so it only shows without one.
         match color(&t.bg) {
             Some(bg) if wall.is_none() => img.pixels_mut().for_each(|p| *p = bg),
@@ -397,8 +447,8 @@ impl Renderer {
         }
         if let Some(a) = &live.art {
             let s = draw_art(a, w as f32, area_h.max(20) as f32, tint);
-            if let Some(i) = svg(s.as_bytes(), w.max(area_h.max(20) as u32)) {
-                imageops::overlay(&mut img, &i, 0, area_y);
+            if let Some(i) = self.drawing(s, w.max(area_h.max(20) as u32)) {
+                imageops::overlay(&mut img, &*i, 0, area_y);
             }
         }
         let ring = live.bar.filter(|_| live.ring);
@@ -412,8 +462,8 @@ impl Renderer {
                  stroke-dasharray='{len:.1} {all:.1}' transform='rotate(-90 {x} {y})'/>", x = aw / 2.0, y = ah / 2.0);
             let s = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {aw} {ah}'>{}{}</svg>",
                 arc("#fff".into(), 0.18, all), arc(format!("#{cr:02x}{cg:02x}{cb:02x}"), 1.0, all * v.clamp(0.0, 1.0)));
-            if let Some(i) = svg(s.as_bytes(), aw.max(ah) as u32) {
-                imageops::overlay(&mut img, &i, 0, area_y);
+            if let Some(i) = self.drawing(s, aw.max(ah) as u32) {
+                imageops::overlay(&mut img, &*i, 0, area_y);
             }
         }
 
@@ -533,10 +583,19 @@ impl Renderer {
 }
 
 /// JPEG the way the deck wants it: upside down, and small enough for one transfer.
+/// Pictures of a video are gone in a moment, so speed matters more than the last bit of quality.
+pub fn encode_quick(img: &RgbaImage, max: usize) -> Vec<u8> {
+    encode_with(img, max, &[78, 50, 25])
+}
+
 pub fn encode(img: &RgbaImage, max: usize) -> Vec<u8> {
+    encode_with(img, max, &[92, 85, 75, 60, 40, 20])
+}
+
+fn encode_with(img: &RgbaImage, max: usize, qualities: &[u8]) -> Vec<u8> {
     let rgb = DynamicImage::ImageRgba8(imageops::rotate180(img)).into_rgb8();
     let mut out = Vec::new();
-    for q in [92, 85, 75, 60, 40, 20] {
+    for &q in qualities {
         out.clear();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, q)
             .encode_image(&rgb)

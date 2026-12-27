@@ -18,6 +18,9 @@ use crate::{
 /// Seconds between two refreshes, or `None` for tiles that don't ask anything.
 pub fn every(a: &Action) -> Option<u64> {
     Some(match a.kind.as_str() {
+        "vpn.toggle" | "vpn.connect" | "vpn.disconnect" | "info.vpn" => 2,
+        "sys.theme" => 5,
+        "info.ip" => 300,
         "info.window" | "info.locks" | "info.progress" => 1,
         "info.net" | "info.playing" | "info.cover" | "info.graph" => 2,
         "info.slideshow" => a.num("every", 30.0).clamp(3.0, 86400.0) as u64,
@@ -91,6 +94,11 @@ pub fn fetch(hub: &Shared, a: &Action) -> Res<Live> {
             let on = os::lock_key(match a.str("which") { "" => "caps", w => w });
             Ok(Live { on: on.ok_or("This keyboard doesn't tell")?, ..Default::default() })
         }
+        "vpn.toggle" | "vpn.connect" | "vpn.disconnect" | "info.vpn" => Ok(crate::vpn::state(a)),
+        "sys.theme" => Ok(Live { on: os::is_dark().unwrap_or(false), ..Default::default() }),
+        "info.ip" => web::agent(8).get("https://www.cloudflare.com/cdn-cgi/trace").call().ok()
+            .and_then(|mut r| r.body_mut().read_to_string().ok())
+            .and_then(|t| crate::vpn::address(&t, a.str("show"))).map(big).ok_or("Your public address can't be loaded".into()),
         "info.gpu" => gpu(a.str("show")),
         "info.ping" => ping(&need(a, "host")?),
         "info.disk" => {

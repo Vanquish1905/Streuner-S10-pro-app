@@ -18,10 +18,12 @@ export type Config = { settings: Record<string, any>; profiles: Profile[]; activ
 export type FieldDef = {
   k: string; label: string; type: string; default?: any; options?: [string, string, string?][]; help?: string; min?: number; max?: number;
   /** Only shown while another field has this value, e.g. `mode=tap`. */
-  show?: string; lazy?: boolean; domains?: string;
+  show?: string;
+  /** Only exists on this system. */
+  os?: 'linux'; lazy?: boolean; domains?: string;
 };
 export type Kind = {
-  kind: string; name: string; icon: string; icon_on?: string; desc?: string; fields: FieldDef[]; dial?: boolean; step_only?: boolean;
+  kind: string; name: string; icon: string; icon_on?: string; desc?: string; fields: FieldDef[]; os?: 'linux'; dial?: boolean; step_only?: boolean;
   /** What Discord calls this function in its keybind list, and the keys for it. */
   bind?: string; key?: string;
 };
@@ -56,6 +58,10 @@ export const S = $state({
   templates: false,
   pressed: '' as string,
   inputs: [] as string[],
+  /** A video that is being read. */
+  making: null as null | { at: number; all: number; video?: HTMLVideoElement; cancel?: () => void },
+  /** Pictures a second the deck really shows, or -1. */
+  videoFps: -1,
   drag: null as null | { kind?: string; from?: Sel },
 });
 
@@ -310,6 +316,9 @@ const inputText = (e: any) =>
 
 export async function boot() {
   const on = <T>(name: string, f: (v: T) => void) => listen<T>(name, (e) => f(e.payload));
+  let quiet: ReturnType<typeof setTimeout>;
+  on<number>('video_fps', (n) => { S.videoFps = n; clearTimeout(quiet); quiet = setTimeout(() => (S.videoFps = -1), 2500); });
+  on<number>('video_progress', (n) => { if (S.making) S.making.at = n; });
   await Promise.all([
     on<{ i: number; src: string }>('tile', (t) => (S.tiles[t.i] = t.src)),
     on<any>('device', (d) => (S.device = d)),

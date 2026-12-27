@@ -40,7 +40,7 @@ pub const GAME_TAP: u64 = 55;
 
 /// Handled by the engine because they change what the deck shows.
 fn is_deck(kind: &str) -> bool {
-    ["page.", "folder.enter", "folder.back", "profile.", "deck.", "info.timer", "info.stopwatch", "info.counter",
+    ["page.", "folder.enter", "folder.back", "profile.", "deck.", "info.timer", "info.focus", "info.stopwatch", "info.counter",
      "flow.toggle", "flow.cycle", "key.switch", "game.cooldown"].iter().any(|p| kind.starts_with(p))
 }
 
@@ -178,11 +178,26 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
     let level = Change::Set(a.num("value", 50.0) as f32 / 100.0);
     match k {
         "" => Ok(()),
-        "app.open" => os::launch_app(need(a, "app", "an app")?, a.str("args")),
-        "web.open" => os::open(&crate::web::normalize(a.str("url"))?),
-        "file.open" => os::open(need(a, "path", "a file")?),
-        "folder.open" => os::open(need(a, "path", "a folder")?),
-        "cmd.run" => os::run(need(a, "cmd", "a command")?),
+        "app.open" => {
+            let app = need(a, "app", "an app")?;
+            os::in_front(os::app_names(app), || os::launch_app(app, a.str("args")))
+        }
+        "web.open" => {
+            let url = crate::web::normalize(a.str("url"))?;
+            os::in_front(os::browser(), || os::open(&url))
+        }
+        "file.open" => {
+            let path = need(a, "path", "a file")?;
+            os::in_front(vec![], || os::open(path))
+        }
+        "folder.open" => {
+            let path = need(a, "path", "a folder")?;
+            os::in_front(vec![], || os::open(path))
+        }
+        "cmd.run" => {
+            let cmd = need(a, "cmd", "a command")?;
+            os::in_front(vec![], || os::run(cmd))
+        }
         "app.close" => os::close_app(need(a, "name", "a program name")?, a.bool("force")),
 
         "key.hotkey" => os::tap(a.str("keys")),
@@ -348,14 +363,31 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "obs.studio" => obs(hub, O::ToggleStudio),
         "obs.transition" => obs(hub, O::Request("TriggerStudioModeTransition", json!({}))),
 
-        "info.cpu" | "info.ram" | "info.graph" | "info.gpu" | "info.net" | "info.disk" => os::system("taskmgr"),
+        "info.cpu" | "info.ram" | "info.graph" | "info.gpu" | "info.net" | "info.disk" => os::in_front(vec![], || os::system("taskmgr")),
         "info.playing" | "info.progress" | "info.cover" => os::tap("MediaPlayPause"),
         "info.locks" => os::tap(match a.str("which") {
             "num" => "NumLock",
             "scroll" => "ScrollLock",
             _ => "CapsLock",
         }),
-        "info.weather" | "info.http" | "info.command" | "info.ping" | "info.slideshow" => {
+        "info.vpn" | "vpn.toggle" | "vpn.connect" | "vpn.disconnect" | "vpn.set" => crate::vpn::run(hub, a),
+        "sys.awake" => {
+            let on = switch(a).unwrap_or(!hub.status.lock().unwrap().awake);
+            os::keep_awake(on)?;
+            hub.update(|s| s.awake = on);
+            Ok(())
+        }
+        "sys.theme" => {
+            let dark = match a.str("mode") {
+                "dark" => true,
+                "light" => false,
+                _ => !os::is_dark().unwrap_or(false),
+            };
+            os::set_dark(dark)?;
+            hub.send(Msg::Stale("sys.theme"));
+            Ok(())
+        }
+        "info.ip" | "info.weather" | "info.http" | "info.command" | "info.ping" | "info.slideshow" => {
             hub.send(Msg::Stale("info."));
             Ok(())
         }
@@ -394,6 +426,7 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         }
         "http.request" => http(a),
         _ => match k.strip_prefix("sys.") {
+            Some(s @ ("taskmgr" | "files" | "settings" | "calc")) => os::in_front(vec![], || os::system(s)),
             Some(s) => os::system(s),
             None => Err(format!("Unknown action {k}")),
         },

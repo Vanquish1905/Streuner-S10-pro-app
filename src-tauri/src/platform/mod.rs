@@ -106,6 +106,62 @@ pub fn mouse_click(button: &str) -> Res {
     Ok(())
 }
 
+/// A window: its number and what its program is called, lower case.
+pub type Window = (u64, Vec<String>);
+
+/// Starts something and brings its window to the front. Without this, systems tend to open windows behind the one
+/// in use, because the start comes from a program in the background.
+pub fn in_front(names: Vec<String>, start: impl FnOnce() -> Res) -> Res {
+    use std::{sync::atomic::{AtomicU32, Ordering::Relaxed}, time::{Duration, Instant}};
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    let me = LAST.fetch_add(1, Relaxed) + 1;
+    allow_front();
+    let before = windows();
+    let was = front_window();
+    start()?;
+    std::thread::spawn(move || {
+        let begin = Instant::now();
+        let mut end = begin + Duration::from_secs(12);
+        let mut raised: Vec<u64> = vec![];
+        // Something started later is more important.
+        while Instant::now() < end && LAST.load(Relaxed) == me {
+            std::thread::sleep(Duration::from_millis(150));
+            let front = front_window();
+            if !raised.is_empty() && front != was && front.is_some_and(|f| !raised.contains(&f)) && !fresh(&before, &windows(), front) {
+                return; // the user went on to another window
+            }
+            let old = raised.is_empty() && begin.elapsed() > Duration::from_millis(1500);
+            if let Some(w) = pick(&before, &windows(), &names, &raised, old) {
+                if front != Some(w) {
+                    raise(w);
+                }
+                if raised.is_empty() {
+                    end = Instant::now() + Duration::from_secs(6); // the real window may follow a start picture
+                }
+                raised.push(w);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn fresh(before: &[Window], now: &[Window], w: Option<u64>) -> bool {
+    now.iter().any(|x| Some(x.0) == w) && !before.iter().any(|x| Some(x.0) == w)
+}
+
+/// The window to bring to the front: a new one, or (with `old`) one that the program already had.
+fn pick(before: &[Window], now: &[Window], names: &[String], raised: &[u64], old: bool) -> Option<u64> {
+    let ours = |w: &&Window| w.1.iter().any(|a| names.iter().any(|b| {
+        a == b || a.len() > 3 && b.len() > 3 && (a.contains(b.as_str()) || b.contains(a.as_str()))
+    }));
+    let new: Vec<&Window> = now.iter().filter(|w| !raised.contains(&w.0) && !before.iter().any(|b| b.0 == w.0)).collect();
+    new.iter().copied().find(|w| ours(w))
+        // Programs often have a different name than their file, so the first new window counts as well.
+        .or(new.first().copied().filter(|_| raised.is_empty()))
+        .or_else(|| now.iter().filter(|_| old).find(ours))
+        .map(|w| w.0)
+}
+
 fn character(code: &str) -> Option<char> {
     code.strip_prefix("Char").and_then(|h| u32::from_str_radix(h, 16).ok()).and_then(char::from_u32)
 }
@@ -171,6 +227,20 @@ pub fn rank(mut apps: Vec<App>, running: &std::collections::HashSet<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_right_window_comes_to_the_front() {
+        let w = |id, name: &str| (id, vec![name.to_string()]);
+        let names = ["firefox".to_string()];
+        let before = [w(1, "code"), w(2, "firefox")];
+        assert_eq!(pick(&before, &before, &names, &[], false), None, "wait for a new window first");
+        assert_eq!(pick(&before, &before, &names, &[], true), Some(2), "it was already open");
+        let now = [w(1, "code"), w(2, "firefox"), w(3, "popup"), w(4, "org.mozilla.firefox")];
+        assert_eq!(pick(&before, &now, &names, &[], false), Some(4));
+        assert_eq!(pick(&before, &now, &names, &[4], false), None, "only once");
+        assert_eq!(pick(&before, &now, &[], &[], false), Some(3));
+        assert_eq!(pick(&before, &before, &[], &[], true), None);
+    }
 
     #[test]
     fn characters_become_keys() {

@@ -4,7 +4,7 @@
   let q = $state('');
   let open = $state<Record<string, boolean>>({ Open: true });
   const cats = $derived(S.catalog
-    .map((c) => ({ ...c, actions: c.actions.filter((a) => !a.step_only && (c.name + ' ' + a.name + ' ' + (a.desc ?? '')).toLowerCase().includes(q.toLowerCase().trim())) }))
+    .map((c) => ({ ...c, actions: c.actions.filter((a) => !a.step_only && (!a.os || S.linux) && (c.name + ' ' + a.name + ' ' + (a.desc ?? '')).toLowerCase().includes(q.toLowerCase().trim())) }))
     .filter((c) => c.actions.length));
 
   /** A click uses the selected control, or the first free key. */

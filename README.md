@@ -9,7 +9,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **172 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+- **182 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
   web requests and multi-step actions
 - **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
   held, or until the next press
@@ -19,18 +19,21 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
   for abilities and ults, mute, and a knob for the sound of the game in front
 - **Clips**: Medal, FTHR Clips, OBS replay, Xbox Game Bar, NVIDIA, Discord and others
 - **Drawing and editing**: Photoshop, GIMP, Krita and Paint with brush size, opacity, zoom and undo on the knobs; video editors too
+- **Proton VPN**: connect, disconnect, and see whether you are protected. On Linux also by country, city or server
 - **Home Assistant**: lights, colors, scenes, sockets, blinds, heating, speakers and sensors, with their state on the key
 - **Volume mixer**: the volume of any app live on the screen, with its icon and a bar that moves with its sound. Finds the
   programs that play sound by itself; turn the knob below to change one, press to mute it
-- **Live display**: clock with digits or hands, date, weather, album cover, song progress, graphs, rings, moon, picture frame, countdown, CPU, GPU, memory, disk, internet speed, ping, battery, sensors, or the
+- **Live display**: clock with digits or hands, date, weather, album cover, song progress, graphs, rings, moon, picture
+  frame, countdown, focus timer, public address, CPU, GPU, memory, disk, internet speed, ping, battery, sensors, or the
   output of your own command
 - **Knobs**: turn, press, hold, and hold and turn. Each knob can have several functions to switch between, its own speed, and
   shows its value on the strip above it
 - **Ready-made profiles**: open the profile menu and choose **Ready-made profiles**
-- **Apps**: finds every app on the PC, suggests some, and is searchable. The key gets the app's own icon and name
+- **Apps**: finds every app on the PC, suggests some, and is searchable. Opened programs come to the front. The key gets the app's own icon and name
 - **Websites**: the key gets the site's logo. You can always choose another icon
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
 - **Pictures for the whole deck**: startup screen, PC locked, deck not in use, and behind the keys of any page
+- **Background videos**: a video or GIF behind the keys, on the lock screen or when the deck isn't in use, with the FPS you set
 - **Profiles, pages and folders**, with automatic switching by program, undo, copy and paste, import and export
 - **Light**: the window is only loaded while it is open; in the background only the small Rust engine works
 
@@ -97,6 +100,24 @@ can't show that. **Microphone > Mute** can: it mutes your mic for every program.
 
 **Settings > OBS Studio** shows the few steps.
 
+## Background videos
+
+Click **… > Picture or video behind the whole page** above the deck and choose a video. It is cut into pictures once, so
+playing it needs little power. Set the **pictures per second** (FPS) from 1 to 30 and how dark it is behind keys right below
+it; the app shows how many pictures your deck really manages. Videos play without sound, up to 60 seconds, and start over at the end.
+
+On Windows this works with every video that Windows can play, and with all others if FFmpeg is installed. On Linux, install
+FFmpeg (`sudo apt install ffmpeg`); the .deb package suggests it by itself.
+
+## Proton VPN
+
+Install Proton VPN and sign in there once. S10 Studio never sees your password.
+
+- **Linux**: needs Proton's official [command line app](https://protonvpn.com/support/linux-cli) (`protonvpn signin`). It can't
+  connect while Proton's normal window app is running.
+- **Windows**: Proton offers no way for other programs to control it, so S10 Studio opens Proton's window and presses its
+  **Connect** or **Disconnect** button for you. Choose where to connect in Proton's app as the **default connection**.
+
 ## Home Assistant
 
 1. In Home Assistant, click your name, choose **Security**, and create a **long-lived access token**.
@@ -137,10 +158,13 @@ writes, but the manufacturer warns that a failed write can damage a deck. The ot
 
 - Linux on Wayland: Discord may not hear keybinds while another window is in front.
 - Linux on Wayland: switching profiles by program doesn't work, because Wayland doesn't tell which window is in front.
+- Linux on Wayland: programs opened with a key may still start behind other windows, because only the desktop decides that there.
 - Linux on Wayland: the app can't read the mouse position there, so enter points yourself.
 - The brush drag for Photoshop works on Windows only. GPU load works with NVIDIA cards, and on Linux also with AMD.
 - The weather tile asks open-meteo.com for the place you enter. Nothing is sent if you don't use it.
-- Moving GIFs run on keys and the touch strip, with up to 10 pictures a second and 120 pictures. As a background they stand still.
+- Moving GIFs as key icons run with up to 10 pictures a second and 120 pictures.
+- How many pictures a second of a background video a real S10 Pro shows is not known yet. It skips pictures it can't keep up with.
+- The public address tile asks cloudflare.com every 5 minutes. Nothing is sent if you don't use it.
 - The microphone meter on Windows only moves while a program uses the microphone. The Lock keys tile on Linux needs a keyboard
   that reports its lights.
 
@@ -159,7 +183,7 @@ npm run tauri dev
 | --- | --- |
 | Actions shown in the app | `shared/actions.json` |
 | Device protocol | `src-tauri/src/protocol.rs`, `device.rs` |
-| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `meters.rs`, `ha.rs`, `mc.rs`, `feeds.rs`, `platform/` |
+| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `meters.rs`, `vpn.rs`, `ha.rs`, `mc.rs`, `feeds.rs`, `platform/` |
 | Knob presets and ready-made profiles | `shared/presets.json` |
 | Interface | `src/` |
 

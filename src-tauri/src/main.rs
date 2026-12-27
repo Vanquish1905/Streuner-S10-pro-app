@@ -8,7 +8,9 @@ mod feeds;
 mod ha;
 mod hub;
 mod macros;
+mod film;
 mod meters;
+mod vpn;
 mod mc;
 mod obs;
 mod platform;
@@ -204,7 +206,7 @@ fn add_picture(hub: &Hub, data: &[u8], ext: &str) -> Res<String> {
 }
 
 #[tauri::command(async)]
-fn import_picture(hub: Hubs, path: Option<String>, data: Option<String>) -> Res<String> {
+fn import_picture(hub: Hubs, path: Option<String>, data: Option<String>, moving: Option<bool>) -> Res<String> {
     let bytes = match (path, data) {
         (Some(p), _) => {
             if std::fs::metadata(&p).map_err(text)?.len() > 60 << 20 {
@@ -215,8 +217,63 @@ fn import_picture(hub: Hubs, path: Option<String>, data: Option<String>) -> Res<
         (_, Some(d)) => B64.decode(d.split(',').next_back().unwrap_or("")).map_err(text)?,
         _ => return Err("No picture given".into()),
     };
+    if moving == Some(true) && bytes.starts_with(b"GIF8") {
+        if let Some(name) = film::from_gif(&hub.store, &bytes) {
+            return Ok(name);
+        }
+    }
     let ext = if bytes.windows(4).take(1024).any(|w| w == b"<svg") { "svg" } else { "png" };
     add_picture(&hub, &bytes, ext)
+}
+
+/// Whether videos can be read without the window's help.
+#[tauri::command(async)]
+fn has_ffmpeg() -> bool {
+    use std::process::Stdio;
+    platform::tool("ffmpeg").arg("-version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success())
+}
+
+#[tauri::command(async)]
+fn import_video(hub: Hubs, path: String) -> Res<String> {
+    film::from_video(&hub.store, &path, |s| hub.event("video_progress", json!(s)))?.ok_or("FFmpeg is missing".into())
+}
+
+/// Videos that the window plays and cuts into pictures itself.
+#[derive(Default)]
+struct Making(Mutex<Option<film::Maker>>);
+
+#[derive(serde::Deserialize)]
+struct Shot {
+    end: u32,
+    jpeg: String,
+}
+
+#[tauri::command(async)]
+fn film_start(hub: Hubs, making: State<Making>) -> Res {
+    *making.0.lock().unwrap() = Some(film::Maker::new(&hub.store)?);
+    Ok(())
+}
+
+/// Says whether there is room for more.
+#[tauri::command(async)]
+fn film_add(making: State<Making>, shots: Vec<Shot>) -> Res<bool> {
+    let mut m = making.0.lock().unwrap();
+    let m = m.as_mut().ok_or("The video was cancelled")?;
+    for s in shots {
+        if !m.add(s.end, B64.decode(s.jpeg).map_err(text)?)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[tauri::command(async)]
+fn film_end(hub: Hubs, making: State<Making>, keep: bool) -> Res<Option<String>> {
+    match making.0.lock().unwrap().take() {
+        Some(m) if keep => m.finish(&hub.store).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// A picture or icon for display in the GUI.
@@ -317,8 +374,15 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
     let mut body = v["profile"].to_string();
     for (name, data) in v["assets"].as_object().into_iter().flatten() {
         let bytes = B64.decode(data.as_str().unwrap_or("")).map_err(text)?;
-        let ext = if name.ends_with(".svg") { "svg" } else { "png" };
-        body = body.replace(&format!("file:{name}"), &add_picture(&hub, &bytes, ext)?);
+        let new = if film::is_film(name) {
+            if !film::Reel::check(&bytes) {
+                return Err("This profile file is damaged".into());
+            }
+            format!("file:{}", hub.store.add_asset(&bytes, "film").map_err(text)?)
+        } else {
+            add_picture(&hub, &bytes, if name.ends_with(".svg") { "svg" } else { "png" })?
+        };
+        body = body.replace(&format!("file:{name}"), &new);
     }
     let mut body: Value = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
     config::modernize(&mut body);
@@ -499,9 +563,10 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .plugin(tauri_plugin_dialog::init())
         .manage(Pending::default())
+        .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
             start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
-            use_favicon, import_picture, picture, icon_library, audio_devices, audio_apps, running_apps,
+            use_favicon, import_picture, has_ffmpeg, import_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
         ])

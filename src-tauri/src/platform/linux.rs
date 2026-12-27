@@ -786,6 +786,61 @@ pub fn launch_app(id: &str, args: &str) -> Res {
     spawn(c)
 }
 
+/// What the windows of an app may be called.
+pub fn app_names(id: &str) -> Vec<String> {
+    let Some(text) = find_desktop(id) else { return vec![] };
+    let d = parse_desktop(&text);
+    let mut v = vec![exe_name(&parse_exec(d.get("Exec").unwrap_or(&"")))];
+    v.extend(d.get("StartupWMClass").map(|s| s.to_lowercase()));
+    v.push(id.trim_end_matches(".desktop").to_lowercase());
+    v.retain(|n| !n.is_empty());
+    v
+}
+
+pub fn browser() -> Vec<String> {
+    output("xdg-settings", &["get", "default-web-browser"]).map(|s| app_names(s.trim())).unwrap_or_default()
+}
+
+pub fn allow_front() {}
+
+fn x_atom(c: &x11rb::rust_connection::RustConnection, name: &str) -> Option<u32> {
+    use x11rb::protocol::xproto::ConnectionExt;
+    Some(c.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom)
+}
+
+fn x_windows(name: &str) -> Option<(x11rb::rust_connection::RustConnection, Vec<u32>)> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let (c, root, _) = x_root().ok()?;
+    let p = c.get_property(false, root, x_atom(&c, name)?, AtomEnum::WINDOW, 0, 4096).ok()?.reply().ok()?;
+    let v = p.value32()?.collect();
+    Some((c, v))
+}
+
+/// All windows, the last used ones first. On Wayland only those of programs that still use X11.
+pub fn windows() -> Vec<Window> {
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+    let Some((c, v)) = x_windows("_NET_CLIENT_LIST_STACKING").or_else(|| x_windows("_NET_CLIENT_LIST")) else { return vec![] };
+    v.iter().rev().map(|w| {
+        let class = c.get_property(false, *w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256).ok().and_then(|r| r.reply().ok());
+        let class = class.map(|r| String::from_utf8_lossy(&r.value).to_lowercase()).unwrap_or_default();
+        (*w as u64, class.split('\0').filter(|s| !s.is_empty()).map(String::from).collect())
+    }).collect()
+}
+
+pub fn front_window() -> Option<u64> {
+    x_windows("_NET_ACTIVE_WINDOW")?.1.first().filter(|w| **w != 0).map(|w| *w as u64)
+}
+
+pub fn raise(w: u64) {
+    use x11rb::{protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask}, wrapper::ConnectionExt as _};
+    let Ok((c, root, _)) = x_root() else { return };
+    let Some(atom) = x_atom(&c, "_NET_ACTIVE_WINDOW") else { return };
+    // 2 means that the user asked for it, so the window manager doesn't hold it back.
+    let e = ClientMessageEvent::new(32, w as u32, atom, [2, 0, 0, 0, 0]);
+    let _ = c.send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, e);
+    let _ = c.sync();
+}
+
 /// Name of the program in front. Wayland does not tell, so this is X11 only.
 pub fn active_app() -> Option<String> {
     use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
@@ -926,6 +981,103 @@ pub fn uptime() -> u64 {
 /// Runs a command and returns what it prints.
 pub fn capture(cmd: &str) -> Res<String> {
     output("sh", &["-c", cmd])
+}
+
+/// A helper program, started without any window.
+pub fn tool(prog: &str) -> Command {
+    command(prog)
+}
+
+// ---------------------------------------------------------------- Proton VPN
+
+const PROTON: &str = "protonvpn";
+
+fn proton(args: &[String]) -> Res<String> {
+    if !on_path(PROTON) {
+        return Err("Proton VPN's command line app is missing. Get it from protonvpn.com/support/linux-cli and sign in once with: protonvpn signin".into());
+    }
+    let o = command(PROTON).args(args).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let (out, err) = (String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    // Some problems are only printed, without an error code.
+    if o.status.success() && !out.trim_start().starts_with("Error") {
+        return Ok(out.into_owned());
+    }
+    let all = format!("{err}\n{out}");
+    let line = all.lines().map(str::trim).find(|l| l.starts_with("Error")).or(all.lines().map(str::trim).rfind(|l| !l.is_empty()));
+    Err(format!("Proton VPN: {}", line.unwrap_or("something went wrong").trim_start_matches("Error:").trim()))
+}
+
+/// Something that changes with every connection, or `None` while there is none.
+pub fn vpn_device() -> Option<String> {
+    fs::read_to_string("/sys/class/net/proton0/ifindex").ok().map(|s| s.trim().into())
+}
+
+pub fn vpn_status() -> Option<String> {
+    proton(&["status".into()]).ok()
+}
+
+pub fn vpn_connect(args: &[String]) -> Res {
+    proton(args).map(|_| ())
+}
+
+pub fn vpn_disconnect() -> Res {
+    proton(&["disconnect".into()]).map(|_| ())
+}
+
+pub fn vpn_set(key: &str, value: &str) -> Res {
+    proton(&["config".into(), "set".into(), key.into(), value.into()]).map(|_| ())
+}
+
+// ---------------------------------------------------------------- staying awake, dark mode
+
+/// The desktop forgets the wish as soon as the connection is closed, so nothing can be left over.
+pub fn keep_awake(on: bool) -> Res {
+    static HELD: Mutex<Option<(Option<zbus::blocking::Connection>, Option<std::process::Child>)>> = Mutex::new(None);
+    let mut held = HELD.lock().unwrap();
+    if let Some((_, Some(mut c))) = held.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if !on {
+        return Ok(());
+    }
+    let bus = zbus::blocking::Connection::session().ok().filter(|c| {
+        ["/org/freedesktop/ScreenSaver", "/ScreenSaver"].iter().any(|path| {
+            c.call_method(Some("org.freedesktop.ScreenSaver"), *path, Some("org.freedesktop.ScreenSaver"), "Inhibit",
+                &("S10 Studio", "Keep awake")).is_ok()
+        })
+    });
+    // Ends together with this app, because its input is closed then.
+    let child = command("systemd-inhibit").args(["--what=idle:sleep", "--who=S10 Studio", "--why=Keep awake", "cat"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok();
+    std::thread::sleep(Duration::from_millis(150));
+    let child = child.and_then(|mut c| matches!(c.try_wait(), Ok(None)).then_some(c));
+    if bus.is_none() && child.is_none() {
+        return Err("This desktop can't be kept awake".into());
+    }
+    *held = Some((bus, child));
+    Ok(())
+}
+
+fn on_kde() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE"))
+}
+
+pub fn is_dark() -> Option<bool> {
+    let s = if on_kde() {
+        ["kreadconfig6", "kreadconfig5"].iter().find_map(|p| output(p, &["--group", "General", "--key", "ColorScheme"]).ok())
+    } else {
+        output("gsettings", &["get", "org.gnome.desktop.interface", "color-scheme"]).ok()
+    };
+    s.map(|s| s.to_lowercase().contains("dark"))
+}
+
+pub fn set_dark(on: bool) -> Res {
+    if on_kde() {
+        return output("plasma-apply-colorscheme", &[if on { "BreezeDark" } else { "BreezeLight" }]).map(|_| ());
+    }
+    output("gsettings", &["set", "org.gnome.desktop.interface", "color-scheme", if on { "prefer-dark" } else { "default" }])
+        .map(|_| ()).map_err(|_| "This desktop has no dark mode that can be switched".into())
 }
 
 /// What is playing, through the desktop's media interface.

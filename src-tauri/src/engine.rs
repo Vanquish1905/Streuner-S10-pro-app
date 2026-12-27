@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender},
         Arc, Mutex,
     },
@@ -17,7 +17,7 @@ use crate::{
     actions,
     config::{Action, Config, Dial, Page, Tile},
     device::Out,
-    feeds, meters,
+    feeds, film::is_film, meters,
     hub::{Msg, Shared, Status},
     platform as os,
     protocol::{self as proto, Input, KEYS, STRIP, TILES},
@@ -100,6 +100,44 @@ pub struct Engine {
     asking: Arc<Mutex<HashSet<String>>>,
     /// Since when moving pictures run, and whether one is visible.
     film: (Instant, bool),
+    video: Video,
+    /// The part of a focus timer that was last announced.
+    parts: HashMap<String, usize>,
+}
+
+/// The video behind the keys.
+struct Video {
+    clock: Watch,
+    next: Instant,
+    /// Whether one is visible right now.
+    on: bool,
+    /// The moment the deck shows, and the one the window shows, in ms.
+    at: u64,
+    gui_at: u64,
+    gui_next: Instant,
+    /// The deck is still busy with the last picture.
+    busy: Arc<AtomicBool>,
+    sent: Instant,
+    count: u32,
+}
+
+impl Video {
+    fn new() -> Self {
+        let now = Instant::now();
+        Video {
+            clock: Watch { since: Some(now), ..Default::default() },
+            next: now, on: false, at: 0, gui_at: 0, gui_next: now, busy: Default::default(), sent: now, count: 0,
+        }
+    }
+
+    fn runs(&self) -> bool {
+        self.on && self.clock.since.is_some()
+    }
+
+    /// A deck that is unplugged in between never says that it is done.
+    fn waits(&self) -> bool {
+        self.busy.load(Ordering::Relaxed) && self.sent.elapsed() < Duration::from_secs(2)
+    }
 }
 
 /// Position of knob presses in the list of held controls, after the keys.
@@ -120,7 +158,7 @@ impl Engine {
             held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), order: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
             flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
-            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false),
+            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false), video: Video::new(), parts: HashMap::new(),
         };
         e.page = e.first_page();
         e
@@ -133,6 +171,9 @@ impl Engine {
             let mut until = tick;
             if self.film.1 {
                 until = until.min(now + Duration::from_millis(render::FRAME));
+            }
+            if self.video.runs() && !self.video.waits() {
+                until = until.min(self.video.next);
             }
             for h in self.held.values().filter(|h| !h.fired) {
                 until = until.min(h.since + HOLD);
@@ -162,6 +203,7 @@ impl Engine {
                 self.tick();
             }
             self.ask();
+            self.play();
             self.draw();
         }
     }
@@ -231,6 +273,7 @@ impl Engine {
             Msg::Input { input, from_gui } => self.input(input, from_gui),
             Msg::Device(d) => {
                 self.connected = d.is_some();
+                self.video.busy = Default::default();
                 *self.hub.device.lock().unwrap() = d.clone();
                 self.hub.event("device", json!(d));
                 self.release_all();
@@ -342,7 +385,7 @@ impl Engine {
                 self.raw(vec![proto::disconnect()]);
                 self.detached = true;
             }
-            "picture" if self.cfg.settings.seamless => {
+            "picture" if self.cfg.settings.seamless && !is_film(picture) => {
                 if let Some(p) = self.hub.renderer.panel(picture) {
                     self.raw(vec![proto::clear_all(), proto::flush()]);
                     self.raw(proto::background(&render::encode(&p, 200_000)));
@@ -354,7 +397,7 @@ impl Engine {
 
     fn leave(&mut self) {
         if let Some(o) = self.overlay.take() {
-            if self.cfg.settings.seamless && self.screen(o).0 == "picture" {
+            if self.cfg.settings.seamless && self.screen(o).0 == "picture" && !is_film(self.screen(o).1) {
                 self.raw(vec![proto::clear_background()]);
             }
             self.last_input = Instant::now();
@@ -366,6 +409,9 @@ impl Engine {
 
     fn tick(&mut self) {
         self.ticks += 1;
+        if self.video.on {
+            self.hub.event("video_fps", json!(std::mem::take(&mut self.video.count)));
+        }
         let s = self.cfg.settings.clone();
         let lock_matters = s.lock.mode != "none" || s.lock_input;
         let locked = lock_matters && os::is_locked();
@@ -404,6 +450,7 @@ impl Engine {
             self.auto_profile();
         }
         self.ring_timers();
+        self.ring_focus();
     }
 
     fn auto_profile(&mut self) {
@@ -447,6 +494,25 @@ impl Engine {
                 }
                 self.hub.toast(&format!("{} is done", if t.title.is_empty() { "Countdown" } else { &t.title }));
             }
+        }
+    }
+
+    /// Says when a focus timer goes from work to break and back.
+    fn ring_focus(&mut self) {
+        let prefix = format!("{}/", self.cfg.active_profile);
+        let mut rang = vec![];
+        for (origin, w) in self.watches.iter().filter(|(o, w)| w.since.is_some() && o.starts_with(&prefix)) {
+            let Some(t) = find_tile(&self.cfg, origin).filter(|t| t.press.kind == "info.focus") else { continue };
+            let f = focus(&t.press, w.elapsed());
+            if self.parts.insert(origin.clone(), f.part).is_some_and(|old| old != f.part) {
+                rang.push((f.work, t.press.str("sound").to_string()));
+            }
+        }
+        for (work, path) in rang {
+            if !path.is_empty() {
+                let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into() });
+            }
+            self.hub.toast(if work { "The break is over" } else { "Time for a break" });
         }
     }
 
@@ -687,6 +753,21 @@ impl Engine {
                     w.toggle();
                 }
             }
+            "deck.video" => match a.str("mode") {
+                "restart" => self.video.clock = Watch { since: Some(Instant::now()), ..Default::default() },
+                m => {
+                    let runs = self.video.clock.since.is_some();
+                    if match m { "play" => !runs, "pause" => runs, _ => true } {
+                        self.video.clock.toggle();
+                    }
+                }
+            },
+            "info.focus" => {
+                let w = self.watches.entry(origin.into()).or_default();
+                w.toggle();
+                let part = focus(a, w.elapsed()).part;
+                self.parts.insert(origin.into(), part);
+            }
             "info.stopwatch" => self.watches.entry(origin.into()).or_default().toggle(),
             "info.counter" => *self.counters.entry(counter_name(a, origin)).or_default() += a.num("step", 1.0),
             "key.switch" => {
@@ -805,6 +886,18 @@ impl Engine {
                     Live { big: Some(big), bar: Some((left / all.as_secs_f64()) as f32), ..Default::default() }
                 }
             },
+            "info.focus" => {
+                let w = self.watches.get(origin);
+                let f = focus(a, w.map_or(Duration::ZERO, Watch::elapsed));
+                Live {
+                    on: w.is_some_and(|w| w.since.is_some()) && !f.work, // green means break
+                    big: Some(format!("{}\n{}", if f.work { "Focus" } else { "Break" }, clock(f.left))),
+                    bar: Some(f.left.as_secs_f32() / f.all.as_secs_f32()),
+                    ..Default::default()
+                }
+            }
+            "deck.video" => lit(self.video.clock.since.is_none()),
+            "sys.awake" => lit(st.awake),
             "info.stopwatch" => {
                 let w = self.watches.get(origin);
                 Live {
@@ -831,7 +924,7 @@ impl Engine {
                 t => t.into(),
             }),
             "info.until" => until(a.str("date"), now.naive_local()),
-            "info.dice" | "info.locks" | "info.cover" | "info.slideshow" => ask().unwrap_or_default(),
+            "vpn.toggle" | "vpn.connect" | "vpn.disconnect" | "info.vpn" | "sys.theme" | "info.dice" | "info.locks" | "info.cover" | "info.slideshow" => ask().unwrap_or_default(),
             "macro.run" | "key.repeat" | "key.latch" | "mouse.latch" | "game.key" | "game.own" => lit(st.active.contains(origin)),
             k if k.starts_with("ha.") => ask().unwrap_or_default(),
             _ if feeds::every(a).is_some() => ask().unwrap_or_else(|| text("…".into())),
@@ -939,7 +1032,7 @@ impl Engine {
     fn compose(&self, i: usize, st: &Status) -> (Option<Tile>, String, Live) {
         let page = self.page();
         if self.alerts.contains_key(&i) {
-            let t = Tile { icon: "lucide:triangle-alert".into(), icon_color: "#ff5464".into(), ..Default::default() };
+            let t = Tile { icon: "lucide:triangle-exclamation-point".into(), icon_color: "#ff5464".into(), ..Default::default() };
             return (Some(t), String::new(), Live::default());
         }
         if let Some((_, name, a)) = i.checked_sub(KEYS).and_then(|n| self.flash.get(&n)).filter(|_| self.cfg.settings.knob_display) {
@@ -978,24 +1071,51 @@ impl Engine {
         (Some(t), String::new(), Live { big: Some(big), ..Default::default() })
     }
 
+    /// Goes on to the next picture of a video when it is time and the deck has shown the last one.
+    fn play(&mut self) {
+        let now = Instant::now();
+        if !self.video.runs() || now < self.video.next || self.video.waits() {
+            return;
+        }
+        let step = Duration::from_secs(1) / self.cfg.settings.video_fps.clamp(1, crate::film::RATE);
+        // Keeps the rhythm, but never tries to catch up.
+        self.video.next = if now - self.video.next < step { self.video.next + step } else { now + step };
+        self.video.at = self.video.clock.elapsed().as_millis() as u64;
+        self.video.count += 1;
+        // The window doesn't need more than ten.
+        if now >= self.video.gui_next {
+            self.video.gui_next = now + Duration::from_millis(95);
+            self.video.gui_at = self.video.at;
+        }
+    }
+
     fn draw(&mut self) {
         self.alerts.retain(|_, t| t.elapsed() < Duration::from_millis(1500));
         self.flash.retain(|_, f| f.0.elapsed() < Duration::from_millis(1300));
         let gui = self.hub.gui.load(Ordering::Relaxed);
         let mode = self.overlay.map(|o| self.screen(o).0.to_string());
-        let seamless = self.cfg.settings.seamless && mode.as_deref() == Some("picture");
+        let seamless = self.cfg.settings.seamless && mode.as_deref() == Some("picture") && !self.overlay.is_some_and(|o| is_film(self.screen(o).1));
         // "none" keeps showing the normal keys, e.g. locked without a lock picture.
         let covered = mode.as_deref().is_some_and(|m| m != "none");
         let deck = self.connected && !self.detached && !seamless && mode.as_deref() != Some("off");
         self.film.1 = false;
+        let was_on = std::mem::take(&mut self.video.on);
+        let mut drew = false;
         if !deck && !gui {
             return;
         }
         let st = self.hub.status.lock().unwrap().clone();
         for i in 0..TILES {
-            let normal = self.compose(i, &st);
+            let mut normal = self.compose(i, &st);
             self.film.1 |= normal.2.frame.is_some() && (gui || !covered);
-            let shown = if covered { self.compose_overlay(i, self.overlay.unwrap()) } else { normal.clone() };
+            let mut shown = if covered { self.compose_overlay(i, self.overlay.unwrap()) } else { normal.clone() };
+            for (x, at, seen) in [(&mut shown, self.video.at, deck), (&mut normal, self.video.gui_at, gui)] {
+                if is_film(&x.1) {
+                    let now = self.hub.renderer.moment(&x.1, at);
+                    self.video.on |= seen && now.is_some();
+                    x.1 = now.map(|m| format!("{m}~{}", self.cfg.settings.video_dim)).unwrap_or_default();
+                }
+            }
             let hash = |x: &(Option<Tile>, String, Live)| {
                 let mut h = DefaultHasher::new();
                 format!("{x:?}").hash(&mut h);
@@ -1009,8 +1129,9 @@ impl Engine {
             let mut done = None;
             if to_deck {
                 let img = paint(&shown);
-                let _ = self.hub.deck.send(Out::Tile(i, render::encode(&img, MAX_JPEG)));
+                let _ = self.hub.deck.send(Out::Tile(i, if shown.1.contains('#') { render::encode_quick } else { render::encode }(&img, MAX_JPEG)));
                 self.sent[i] = hs;
+                drew = true;
                 if hs == hn {
                     done = Some(img);
                 }
@@ -1022,6 +1143,18 @@ impl Engine {
                 self.hub.event("tile", json!({"i": i, "src": format!("data:image/png;base64,{b}")}));
                 self.gui[i] = hn;
             }
+        }
+        if self.video.on && !was_on {
+            self.video.next = Instant::now();
+        }
+        if drew && self.video.on {
+            let (busy, hub) = (self.video.busy.clone(), self.hub.clone());
+            busy.store(true, Ordering::Relaxed);
+            self.video.sent = Instant::now();
+            let _ = self.hub.deck.send(Out::Mark(Box::new(move || {
+                busy.store(false, Ordering::Relaxed);
+                hub.send(Msg::Refresh);
+            })));
         }
     }
 }
@@ -1049,7 +1182,33 @@ fn until(date: &str, now: chrono::NaiveDateTime) -> Live {
 }
 
 fn resets(kind: &str) -> bool {
-    matches!(kind, "info.timer" | "info.stopwatch" | "info.counter")
+    matches!(kind, "info.focus" | "info.timer" | "info.stopwatch" | "info.counter")
+}
+
+struct Focus {
+    /// Counts all parts since the start.
+    part: usize,
+    work: bool,
+    left: Duration,
+    all: Duration,
+}
+
+/// Four times work and a short break, but the fourth break is long.
+fn focus(a: &Action, at: Duration) -> Focus {
+    let min = |k: &str, d: f64| Duration::from_secs_f64((a.num(k, d) * 60.0).clamp(1.0, 36_000.0));
+    let (work, short, long) = (min("work", 25.0), min("short", 5.0), min("long", 15.0));
+    let round = work * 4 + short * 3 + long;
+    let rounds = (at.as_secs_f64() / round.as_secs_f64()) as u32;
+    let mut rest = at.saturating_sub(round * rounds);
+    for i in 0..8 {
+        let all = match i { 7 => long, i if i % 2 == 0 => work, _ => short };
+        if rest < all || i == 7 {
+            let left = Duration::from_secs(all.saturating_sub(rest).as_secs_f64().ceil() as u64);
+            return Focus { part: rounds as usize * 8 + i, work: i % 2 == 0, left, all };
+        }
+        rest -= all;
+    }
+    unreachable!()
 }
 
 fn timer_length(a: &Action) -> Duration {
@@ -1334,16 +1493,65 @@ mod tests {
         r.until("ready again", |r| r.tile(0) == ready);
     }
 
+    #[test]
+    fn videos_run_at_the_chosen_speed_and_pause() {
+        let r = rig("video", |c, s| {
+            c.settings.video_fps = 5;
+            c.profiles[0].pages[0].wallpaper = crate::film::tests::sample(s);
+            c.profiles[0].pages[0].keys[0] = key("deck.video", json!({"mode": "toggle"}));
+        });
+        // Tiles without a key show nothing but the video, which gets brighter and starts over.
+        let seen = std::cell::RefCell::new(HashSet::new());
+        r.until("all pictures", |r| {
+            seen.borrow_mut().insert(r.tile(7));
+            seen.borrow().len() >= 3
+        });
+        let shown = || r.events.lock().unwrap().iter().filter(|e| e.0 == "video_fps").filter_map(|e| e.1.as_u64()).collect::<Vec<_>>();
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(shown()[1..].iter().all(|n| (3..=6).contains(n)), "{:?}", shown());
+        r.tap(0);
+        std::thread::sleep(Duration::from_millis(300));
+        let (a, n) = (r.tile(7), shown().len());
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(a == r.tile(7), "paused");
+        r.tap(0);
+        r.until("runs again", |r| r.tile(7) != a && shown().len() > n);
+    }
+
+    #[test]
+    fn focus_goes_through_work_and_breaks() {
+        let a = crate::config::act("info.focus", json!({"work": 25, "short": 5, "long": 15}));
+        let at = |min: u64| {
+            let f = focus(&a, Duration::from_secs(min * 60));
+            (f.part, f.work, f.left.as_secs() / 60)
+        };
+        assert_eq!([at(0), at(25), at(29), at(30)], [(0, true, 25), (1, false, 5), (1, false, 1), (2, true, 25)]);
+        assert_eq!([at(114), at(115), at(129), at(130)], [(6, true, 1), (7, false, 15), (7, false, 1), (8, true, 25)]);
+    }
+
+    /// A symbol that was renamed would leave an empty key.
+    #[test]
+    fn symbols_named_in_the_code_exist() {
+        for src in [include_str!("engine.rs"), include_str!("vpn.rs"), include_str!("feeds.rs"), include_str!("ha.rs")] {
+            for part in src.split("\"lucide:").skip(1) {
+                let name = part.split('"').next().unwrap();
+                if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    assert!(render::ICONS.contains_key(&format!("lucide:{name}")), "{name}");
+                }
+            }
+        }
+    }
+
     /// Every action in the menu must be known to the program.
     #[test]
     fn every_catalog_action_is_implemented() {
-        let src = [include_str!("actions.rs"), include_str!("engine.rs"), include_str!("ha.rs"), include_str!("feeds.rs")].concat();
+        let src = [include_str!("actions.rs"), include_str!("engine.rs"), include_str!("ha.rs"), include_str!("feeds.rs"), include_str!("vpn.rs")].concat();
         for k in render::KINDS.keys() {
             if k.starts_with("pack.") {
                 continue; // checked in presets_and_shortcuts_are_valid
             }
             let sys = k.strip_prefix("sys.");
-            if let Some(s) = sys {
+            if let Some(s) = sys.filter(|_| !src.contains(&format!("\"{k}\""))) {
                 assert!(include_str!("platform/linux.rs").contains(&format!("\"{s}\"")), "{k}");
                 assert!(include_str!("platform/win.rs").contains(&format!("\"{s}\"")), "{k}");
             } else {

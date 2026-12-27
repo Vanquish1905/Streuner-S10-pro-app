@@ -97,11 +97,11 @@
         {:else if S.settings === 'screens'}
           <section><h3>While my PC is locked</h3>
             <select bind:value={s.lock.mode}>{#each [...MODES, ['boot', "The deck's startup picture"]] as [v, l]}<option value={v}>{l}</option>{/each}</select>
-            {#if s.lock.mode === 'picture'}<PictureField value={s.lock.picture} onset={(v) => (s.lock.picture = v)} />{/if}</section>
+            {#if s.lock.mode === 'picture'}<PictureField video value={s.lock.picture} onset={(v) => (s.lock.picture = v)} />{/if}</section>
           <section><h3>When I don't use the deck</h3>
             <div class="row"><select bind:value={s.idle.mode}>{#each MODES as [v, l]}<option value={v}>{l}</option>{/each}</select>
               {#if s.idle.mode !== 'none'}<span class="dim">after</span><input class="num" type="number" min="1" max="600" bind:value={s.idle_minutes} /><span class="dim">minutes</span>{/if}</div>
-            {#if s.idle.mode === 'picture'}<PictureField value={s.idle.picture} onset={(v) => (s.idle.picture = v)} />{/if}</section>
+            {#if s.idle.mode === 'picture'}<PictureField video value={s.idle.picture} onset={(v) => (s.idle.picture = v)} />{/if}</section>
           <section><h3>Startup picture</h3>
             <p class="dim small">Shown while the PC boots and whenever this app isn't running. It is stored inside the deck.</p>
             <PictureField value={bootPic} onset={(v) => { bootPic = v; armed = false; }} />

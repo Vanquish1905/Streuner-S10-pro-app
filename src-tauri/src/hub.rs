@@ -32,6 +32,8 @@ pub struct Status {
     pub cpu: f32,
     pub ram: f32,
     pub obs: obs::State,
+    /// The PC is kept from falling asleep.
+    pub awake: bool,
     /// Answers for live tiles, by `feeds::key`.
     pub feeds: BTreeMap<String, Live>,
     /// Controls whose macro is running or whose key is held down.

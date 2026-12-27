@@ -135,7 +135,7 @@
             <button class="ghost icon" title="Page settings" aria-label="Page settings" onclick={() => (menu = menu === 'page' ? '' : 'page')}><Icon name="ellipsis" size={16} /></button>
             {#if menu === 'page'}<div class="menu right">
               <label class="field"><span>Page name</span><input bind:value={now.name} /></label>
-              <div class="field"><span>Picture behind the whole page</span><PictureField value={page().wallpaper} onset={(v) => (page().wallpaper = v)} /></div>
+              <div class="field"><span>Picture or video behind the whole page</span><PictureField video value={page().wallpaper} onset={(v) => (page().wallpaper = v)} /></div>
               {#if page().parent || profile().pages.filter((p) => !p.parent).length > 1}<button class="danger" onclick={() => (sure === 'page' ? removePage() : (sure = 'page'))}>{sure === 'page' ? 'Click again to delete' : page().parent ? 'Delete folder' : 'Delete page'}</button>{/if}
             </div>{/if}
           </div>
@@ -148,6 +148,15 @@
   </div>
   {#if S.settings}<Settings />{/if}
   {#if S.templates}<Templates />{/if}
+  {#if S.making}
+    <div class="making"><div role="dialog" aria-label="Reading the video">
+      {#if S.making.video}<span class="film" {@attach (n: HTMLElement) => { const v = S.making?.video; if (v) n.replaceChildren(v); }}></span>{/if}
+      <b>Reading your video…</b>
+      <progress max={S.making.all || 60} value={S.making.at || undefined}></progress>
+      <span class="dim small">This happens only once. {S.making.cancel ? 'It takes as long as the video. Keep this window open.' : ''}</span>
+      {#if S.making.cancel}<button onclick={S.making.cancel}>Cancel</button>{/if}
+    </div></div>
+  {/if}
   <div class="toasts" role="status">{#each S.toasts as t (t.id)}<div class:good={t.good}><Icon name={t.good ? 'circle-check' : 'circle-exclamation-point'} size={17} />{t.text}</div>{/each}</div>
 {/if}
 
@@ -169,6 +178,10 @@
   .state i { width: 9px; height: 9px; border-radius: 50%; background: var(--red); }
   .state.good i { background: var(--green); }
   .banner { display: flex; align-items: center; gap: 12px; background: color-mix(in srgb, var(--yellow) 16%, transparent); border-radius: 12px; padding: 10px 14px; width: min(100%, 640px); }
+  .making { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: rgb(0 0 0 / 0.55); }
+  .making > div { display: flex; flex-direction: column; gap: 10px; width: 340px; padding: 18px; background: var(--side); border: 1px solid var(--line); border-radius: 14px; }
+  .film :global(video) { width: 100%; aspect-ratio: 5 / 3; object-fit: cover; border-radius: 8px; background: #000; }
+  progress { width: 100%; }
   .toasts { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; z-index: 40; pointer-events: none; }
   .toasts div { display: flex; gap: 9px; align-items: center; background: #7d2733; color: #fff; border-radius: 10px; padding: 10px 14px; max-width: 520px; box-shadow: 0 8px 24px rgb(0 0 0 / 0.35); }
   .toasts .good { background: #1c5c3c; }

@@ -27,6 +27,7 @@
 
   const visible = (f: FieldDef) => {
     if (action.kind === 'game.own' && f.k === 'name' && tile) return false; // the title is the name
+    if (f.os && !S.linux) return false;
     const [k, v] = f.show?.split('=') ?? [];
     return !k || String(val(kind!.fields.find((x) => x.k === k)!)) === v;
   };

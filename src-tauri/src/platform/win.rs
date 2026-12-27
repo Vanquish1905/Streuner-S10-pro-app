@@ -10,7 +10,7 @@ use windows::{
         Media::Audio::{Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, *},
         System::{
             Com::{StructuredStorage::PropVariantToStringAlloc, *},
-            Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS},
+            Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS},
             RemoteDesktop::*,
             Shutdown::LockWorkStation,
             SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -606,6 +606,61 @@ pub fn launch_app(id: &str, args: &str) -> Res {
     shell_open(&format!("shell:AppsFolder\\{id}"), args)
 }
 
+/// What the program of an app is called, if its id tells.
+pub fn app_names(id: &str) -> Vec<String> {
+    let file = id.rsplit('\\').next().unwrap_or("").to_lowercase();
+    file.strip_suffix(".exe").map(|n| vec![n.to_string()]).unwrap_or_default()
+}
+
+/// Browsers bring themselves to the front here once they are allowed to.
+pub fn browser() -> Vec<String> {
+    vec![]
+}
+
+/// Only a program that just got input may put windows in front or allow it to others. This input does nothing.
+pub fn allow_front() {
+    let _ = send(&[mouse(MOUSE_EVENT_FLAGS(0), 0)]);
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// All windows, the last used ones first.
+pub fn windows() -> Vec<Window> {
+    use windows::{core::BOOL, Win32::Foundation::{HWND, LPARAM}};
+    unsafe extern "system" fn add(w: HWND, out: LPARAM) -> BOOL {
+        let tool = GetWindowLongW(w, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        if IsWindowVisible(w).as_bool() && !tool && GetWindowTextLengthW(w) > 0 {
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, Some(&mut pid));
+            (*(out.0 as *mut Vec<Window>)).push((w.0 as u64, process_name(pid).into_iter().collect()));
+        }
+        true.into()
+    }
+    let mut v: Vec<Window> = vec![];
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+pub fn front_window() -> Option<u64> {
+    let w = unsafe { GetForegroundWindow() };
+    (!w.is_invalid()).then_some(w.0 as u64)
+}
+
+pub fn raise(w: u64) {
+    let w = windows::Win32::Foundation::HWND(w as *mut _);
+    allow_front();
+    unsafe {
+        if IsIconic(w).as_bool() {
+            let _ = ShowWindow(w, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(w);
+        let _ = BringWindowToTop(w);
+    }
+}
+
 // ---------------------------------------------------------------- session & system
 
 pub fn is_locked() -> bool {
@@ -719,6 +774,154 @@ pub fn capture(cmd: &str) -> Res<String> {
     }
 }
 
+/// A helper program, started without any window.
+pub fn tool(prog: &str) -> Command {
+    let mut c = Command::new(prog);
+    c.creation_flags(NO_WINDOW);
+    c
+}
+
+// ---------------------------------------------------------------- Proton VPN
+
+/// Something that changes with every connection, or `None` while there is none.
+pub fn vpn_device() -> Option<String> {
+    use windows::core::GUID;
+    // The adapters that Proton's app creates. They only exist while it is connected.
+    const OWN: [GUID; 2] = [GUID::from_u128(0xEAB2262D_9AB1_5975_7D92_334D06F4972B), GUID::from_u128(0xAC128890_BDB1_CE5C_D1DB_EFB01DE370B2)];
+    let wide = |s: &[u16]| String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())]).to_lowercase();
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if GetIfTable2(&mut t).is_err() || t.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts((*t).Table.as_ptr(), (*t).NumEntries as usize);
+        let hit = rows.iter().find(|r| {
+            r.OperStatus.0 == 1 && (OWN.contains(&r.InterfaceGuid) || wide(&r.Alias).starts_with("protonvpn"))
+        }).map(|r| r.InterfaceIndex.to_string());
+        FreeMibTable(t as _);
+        hit
+    }
+}
+
+/// Proton's app for Windows doesn't tell other programs which server it uses.
+pub fn vpn_status() -> Option<String> {
+    None
+}
+
+pub fn vpn_connect(args: &[String]) -> Res {
+    if args.len() > 1 {
+        return Err("Proton VPN for Windows can't be told where to connect. Choose it in Proton's app as the default connection and set this key to Fastest or default".into());
+    }
+    if vpn_device().is_some() { Ok(()) } else { proton_button("ConnectionCardConnectButton") }
+}
+
+pub fn vpn_disconnect() -> Res {
+    if vpn_device().is_none() { Ok(()) } else { proton_button("ConnectionCardDisconnectButton") }
+}
+
+pub fn vpn_set(_: &str, _: &str) -> Res {
+    Err("On Windows, Proton VPN can only change this in its own app".into())
+}
+
+/// Brings Proton's window to the front, presses one of its buttons and puts everything back.
+fn proton_button(id: &str) -> Res {
+    use windows::Win32::UI::Accessibility::*;
+    com();
+    let dir = std::env::var("ProgramFiles").unwrap_or("C:\\Program Files".into());
+    let exe = Path::new(&dir).join("Proton\\VPN\\ProtonVPN.Launcher.exe");
+    if !exe.exists() {
+        return Err("Proton VPN is not installed. Get it from protonvpn.com and sign in once".into());
+    }
+    let before = unsafe { GetForegroundWindow() };
+    let open = proton_window().is_some();
+    shell_open(&exe.to_string_lossy(), "")?;
+    let auto: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.map_err(err)?;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20); // it may have to start first
+    let press = |w| -> windows::core::Result<()> {
+        unsafe {
+            let c = auto.CreatePropertyCondition(UIA_AutomationIdPropertyId, &windows::Win32::System::Variant::VARIANT::from(id))?;
+            let b = auto.ElementFromHandle(w)?.FindFirst(TreeScope_Descendants, &c)?;
+            b.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)?.Invoke()
+        }
+    };
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Some(w) = proton_window() {
+            if press(w).is_ok() {
+                unsafe {
+                    if !open {
+                        let _ = ShowWindow(w, SW_MINIMIZE);
+                    }
+                    let _ = SetForegroundWindow(before);
+                }
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() > end {
+            return Err("Proton VPN did not react. Open it once and check that you are signed in".into());
+        }
+    }
+}
+
+fn proton_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::{core::BOOL, Win32::Foundation::{HWND, LPARAM}};
+    unsafe extern "system" fn look(w: HWND, out: LPARAM) -> BOOL {
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, Some(&mut pid));
+        let hit = IsWindowVisible(w).as_bool() && GetWindowTextLengthW(w) > 0 && process_name(pid).as_deref() == Some("protonvpn.client");
+        if hit {
+            *(out.0 as *mut HWND) = w;
+        }
+        BOOL(!hit as i32)
+    }
+    let mut w = HWND::default();
+    unsafe {
+        let _ = EnumWindows(Some(look), LPARAM(&mut w as *mut _ as isize));
+    }
+    (!w.is_invalid()).then_some(w)
+}
+
+// ---------------------------------------------------------------- staying awake, dark mode
+
+/// Windows forgets the wish when the thread that made it ends.
+pub fn keep_awake(on: bool) -> Res {
+    static STOP: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+    let mut stop = STOP.lock().unwrap();
+    *stop = None; // ends the old thread
+    if on {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+            let _ = rx.recv();
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        });
+        *stop = Some(tx);
+    }
+    Ok(())
+}
+
+const THEME: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+
+pub fn is_dark() -> Option<bool> {
+    let o = tool("reg").args(["query", THEME, "/v", "AppsUseLightTheme"]).output().ok()?;
+    Some(String::from_utf8_lossy(&o.stdout).trim_end().ends_with("0x0"))
+}
+
+pub fn set_dark(on: bool) -> Res {
+    for k in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+        let s = tool("reg").args(["add", THEME, "/v", k, "/t", "REG_DWORD", "/d", if on { "0" } else { "1" }, "/f"]).output();
+        if !s.is_ok_and(|s| s.status.success()) {
+            return Err("Windows did not accept the change".into());
+        }
+    }
+    let what = HSTRING::from("ImmersiveColorSet");
+    unsafe {
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(what.as_ptr() as isize), SMTO_ABORTIFHUNG, 200, None);
+    }
+    Ok(())
+}
+
 fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
     com();
@@ -808,6 +1011,16 @@ mod tests {
             cover(&t);
         }
         assert!(lock_key("caps").is_some());
+        assert_eq!(app_names("{6D80}\\Some App\\Tool.exe"), ["tool"]);
+        allow_front();
+        let _ = (windows(), front_window());
+        assert!(vpn_device().is_none() && proton_window().is_none());
+        keep_awake(true).unwrap();
+        keep_awake(false).unwrap();
+        let dark = is_dark().unwrap();
+        set_dark(!dark).unwrap();
+        assert_eq!(is_dark(), Some(!dark));
+        set_dark(dark).unwrap();
     }
 
     #[test]

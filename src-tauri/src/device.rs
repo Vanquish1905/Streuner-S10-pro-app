@@ -20,6 +20,8 @@ pub enum Out {
     /// JPEG for one tile. Shown together with everything else that is queued.
     Tile(usize, Vec<u8>),
     Raw(Vec<Packet>),
+    /// Called when everything before it was written.
+    Mark(Box<dyn FnOnce() + Send>),
     Boot(Vec<Packet>, Sender<Result<(), String>>),
     /// Says goodbye to the deck and confirms.
     Close(Sender<()>),
@@ -67,6 +69,7 @@ pub fn write_loop(port: &mut dyn Port, rx: &Receiver<Out>, gone: &AtomicBool) ->
                 show(port, &mut tiles)?;
                 match o {
                     Out::Raw(p) => write_all(port, &p)?,
+                    Out::Mark(f) => f(),
                     Out::Boot(p, done) => {
                         let r = write_all(port, &p);
                         // Give the firmware time to store it before anything else arrives.

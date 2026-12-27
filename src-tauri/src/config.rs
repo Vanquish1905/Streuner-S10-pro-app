@@ -189,6 +189,10 @@ pub struct Settings {
     pub boot_picture: String,
     /// Send full-device pictures as one image. Only some firmwares support it.
     pub seamless: bool,
+    /// Pictures a second of videos behind the keys.
+    pub video_fps: u32,
+    /// How much darker a video is behind a key, in percent.
+    pub video_dim: u32,
     pub swipe_pages: bool,
     pub swipe_invert: bool,
     pub auto_profile: bool,
@@ -217,6 +221,8 @@ impl Default for Settings {
             idle_minutes: 10,
             boot_picture: String::new(),
             seamless: false,
+            video_fps: 15,
+            video_dim: 25,
             swipe_pages: true,
             swipe_invert: false,
             auto_profile: true,
@@ -446,6 +452,16 @@ impl Store {
         if !path.exists() {
             write_atomic(&path, data, false)?;
         }
+        Ok(name)
+    }
+
+    /// Moves a finished file into the assets, under its hash.
+    pub fn adopt(&self, from: &Path, ext: &str) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        io::copy(&mut fs::File::open(from)?, &mut h)?;
+        let name = format!("{}.{ext}", hex(&h.finalize()[..12]));
+        fs::rename(from, self.dir.join("assets").join(&name))?;
         Ok(name)
     }
 
