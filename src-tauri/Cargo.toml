@@ -1,6 +1,6 @@
 [package]
 name = "s10-studio"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Vanquish1905 <187985902+Vanquish1905@users.noreply.github.com>"]
 description = "Fast, friendly control software for the Streonor S10 Pro"
 license = "GPL-3.0-only"
@@ -44,6 +44,7 @@ windows-core = "0.61"
 windows = { version = "0.61", features = [
   "Foundation",
   "Media_Control",
+  "Storage_Streams",
   "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

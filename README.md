@@ -9,7 +9,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **161 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+- **172 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
   web requests and multi-step actions
 - **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
   held, or until the next press
@@ -20,7 +20,9 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 - **Clips**: Medal, FTHR Clips, OBS replay, Xbox Game Bar, NVIDIA, Discord and others
 - **Drawing and editing**: Photoshop, GIMP, Krita and Paint with brush size, opacity, zoom and undo on the knobs; video editors too
 - **Home Assistant**: lights, colors, scenes, sockets, blinds, heating, speakers and sensors, with their state on the key
-- **Live display**: clock, date, weather, music, countdown, CPU, GPU, memory, disk, internet speed, ping, battery, sensors, or the
+- **Volume mixer**: the volume of any app live on the screen, with its icon and a bar that moves with its sound. Finds the
+  programs that play sound by itself; turn the knob below to change one, press to mute it
+- **Live display**: clock with digits or hands, date, weather, album cover, song progress, graphs, rings, moon, picture frame, countdown, CPU, GPU, memory, disk, internet speed, ping, battery, sensors, or the
   output of your own command
 - **Knobs**: turn, press, hold, and hold and turn. Each knob can have several functions to switch between, its own speed, and
   shows its value on the strip above it
@@ -138,7 +140,9 @@ writes, but the manufacturer warns that a failed write can damage a deck. The ot
 - Linux on Wayland: the app can't read the mouse position there, so enter points yourself.
 - The brush drag for Photoshop works on Windows only. GPU load works with NVIDIA cards, and on Linux also with AMD.
 - The weather tile asks open-meteo.com for the place you enter. Nothing is sent if you don't use it.
-- Animated GIFs show their first frame.
+- Moving GIFs run on keys and the touch strip, with up to 10 pictures a second and 120 pictures. As a background they stand still.
+- The microphone meter on Windows only moves while a program uses the microphone. The Lock keys tile on Linux needs a keyboard
+  that reports its lights.
 
 ## Development
 
@@ -155,7 +159,7 @@ npm run tauri dev
 | --- | --- |
 | Actions shown in the app | `shared/actions.json` |
 | Device protocol | `src-tauri/src/protocol.rs`, `device.rs` |
-| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `ha.rs`, `mc.rs`, `feeds.rs`, `platform/` |
+| What actions do | `src-tauri/src/actions.rs`, `macros.rs`, `meters.rs`, `ha.rs`, `mc.rs`, `feeds.rs`, `platform/` |
 | Knob presets and ready-made profiles | `shared/presets.json` |
 | Interface | `src/` |
 

@@ -36,6 +36,19 @@ pub struct Level {
     pub muted: bool,
 }
 
+/// A song or video. Times are in seconds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    /// Where the picture is, or anything that differs between pictures.
+    pub cover: String,
+    pub at: f64,
+    /// 0 if unknown, for example for radio.
+    pub length: f64,
+    pub playing: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Change {
     Add(f32),

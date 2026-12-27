@@ -192,6 +192,7 @@ export const presetDial = ({ name, left, right, press, accel }: KnobPreset) => n
 
 /** The knob setup that fits an action from the library. */
 export function dialFor(kind: string): Dial {
+  kind = { 'info.app_volume': 'vol.app', 'info.front_volume': 'vol.front', 'info.mixer': 'vol.mixer', 'info.volume': 'vol.up', 'info.mic': 'mic.up' }[kind] ?? kind;
   const uses = (k: KnobPreset, x: string) => k.left.kind === x || k.right.kind === x;
   const same = S.presets.knobs.find((k) => uses(k, kind));
   if (same) return presetDial(same);
@@ -216,11 +217,16 @@ export function addTemplate(x: ProfilePreset) {
 /** Puts an action from the library on a control. */
 export function place(kind: string, s: Sel) {
   if (s.type === 'dial') {
-    page().dials[s.i] = dialFor(kind);
+    const d = dialFor(kind);
+    // Every knob gets its own program.
+    for (const x of [d.left, d.right, d.press]) if (x.kind === 'vol.mixer') x.p = { ...x.p, slot: s.i + 1 };
+    if (d.name.startsWith('Mixer place')) d.name = `Mixer place ${s.i + 1}`;
+    page().dials[s.i] = d;
   } else {
     const old = tileAt(s);
     const t = newTile(kind);
     dress(t);
+    if (kind === 'info.mixer' && s.type === 'strip') t.press.p = { ...t.press.p, slot: s.i + 1 };
     if (old) Object.assign(t, { bg: old.bg, title_color: old.title_color, title_size: old.title_size, title_pos: old.title_pos });
     if (kind === 'folder.enter') {
       const f = newPage('New folder', page().id);

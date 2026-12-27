@@ -8,6 +8,7 @@ mod feeds;
 mod ha;
 mod hub;
 mod macros;
+mod meters;
 mod mc;
 mod obs;
 mod platform;
@@ -192,6 +193,8 @@ fn add_picture(hub: &Hub, data: &[u8], ext: &str) -> Res<String> {
     // Keep vector files; shrink everything else to what an 800x480 panel can show.
     let name = if ext == "svg" {
         hub.store.add_asset(data, "svg")
+    } else if data.starts_with(b"GIF8") && data.len() <= 15 << 20 {
+        hub.store.add_asset(data, "gif") // may move
     } else if img.width() > 1600 || img.height() > 1600 {
         hub.store.add_asset(&render::png(&img.thumbnail(1600, 1600).into_rgba8()), "png")
     } else {
@@ -413,6 +416,7 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
         deck,
         obs: ob,
         sound: so,
+        meters: Default::default(),
         emit: Box::new(move |name, v| {
             let _ = handle.emit(name, v);
         }),
@@ -429,9 +433,14 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
     let h = hub.clone();
     go("sound", Box::new(move || sound::run(so_rx, |e| h.toast(&e))))?;
     let h = hub.clone();
+    go("meters", Box::new(move || meters::run(h)))?;
+    let h = hub.clone();
     go("audio", Box::new(move || {
         platform::prepare_input();
-        platform::watch_audio(|| {
+        platform::watch_audio(|program| {
+            if program {
+                return h.meters.poke();
+            }
             let (out, mic) = (platform::level(false).unwrap_or_default(), platform::level(true).unwrap_or_default());
             h.update(|s| {
                 s.out = out;

@@ -11,7 +11,7 @@ use std::sync::{
 
 use crate::{
     config::{Action, Config, Secrets, Store},
-    device, obs,
+    device, meters, obs,
     platform::Level,
     protocol::Input,
     render::{Live, Renderer},
@@ -22,6 +22,13 @@ use crate::{
 pub struct Status {
     pub out: Level,
     pub mic: Level,
+    /// Programs that play sound, only while the deck shows one of them.
+    pub apps: Vec<meters::AppSound>,
+    /// The program in front, while something needs it.
+    pub front: String,
+    /// How loud it is right now, 0 to `meters::STEPS`.
+    pub loud_out: u8,
+    pub loud_mic: u8,
     pub cpu: f32,
     pub ram: f32,
     pub obs: obs::State,
@@ -75,6 +82,7 @@ pub struct Hub {
     pub deck: Sender<device::Out>,
     pub obs: Sender<obs::Cmd>,
     pub sound: Sender<sound::Cmd>,
+    pub meters: meters::Signal,
     #[allow(clippy::type_complexity)]
     pub emit: Box<dyn Fn(&str, Value) + Send + Sync>,
 }

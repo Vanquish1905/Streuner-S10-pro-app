@@ -7,7 +7,7 @@ use windows::{
         Graphics::Gdi::*,
         NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2},
         Storage::FileSystem::GetDiskFreeSpaceExW,
-        Media::Audio::{Endpoints::IAudioEndpointVolume, *},
+        Media::Audio::{Endpoints::{IAudioEndpointVolume, IAudioMeterInformation}, *},
         System::{
             Com::{StructuredStorage::PropVariantToStringAlloc, *},
             Power::{GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS},
@@ -385,6 +385,10 @@ pub fn set_audio_device(_input: bool, id: &str) -> Res {
 }
 
 fn sessions() -> Res<Vec<(String, ISimpleAudioVolume)>> {
+    Ok(controls()?.into_iter().filter_map(|(n, s)| Some((n, s.cast().ok()?))).collect())
+}
+
+fn controls() -> Res<Vec<(String, IAudioSessionControl2)>> {
     unsafe {
         let d = enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).map_err(err)?;
         let m: IAudioSessionManager2 = d.Activate(CLSCTX_ALL, None).map_err(err)?;
@@ -394,8 +398,8 @@ fn sessions() -> Res<Vec<(String, ISimpleAudioVolume)>> {
             let Ok(s) = list.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
             // Returns an error-like success code for shared sessions, the pid is still right.
             let Ok(pid) = s.GetProcessId() else { continue };
-            if let (Some(n), Ok(v)) = (process_name(pid), s.cast::<ISimpleAudioVolume>()) {
-                out.push((n, v));
+            if let Some(n) = process_name(pid) {
+                out.push((n, s));
             }
         }
         Ok(out)
@@ -431,16 +435,86 @@ pub fn change_app(name: &str, c: Change) -> Res {
 }
 
 /// Reading the level takes microseconds here, so a slow poll is the simplest reliable way.
-pub fn watch_audio(f: impl Fn()) {
+pub fn watch_audio(f: impl Fn(bool)) {
     let mut last = None;
     loop {
         let now = (level(false).ok(), level(true).ok());
         if last != Some(now) {
             last = Some(now);
-            f();
+            f(false);
         }
         std::thread::sleep(Duration::from_millis(700));
     }
+}
+
+/// Volumes and loudness of the programs that play sound.
+pub struct Mixer {
+    meters: Vec<(String, IAudioMeterInformation)>,
+    ends: std::collections::HashMap<bool, (std::time::Instant, Option<IAudioMeterInformation>)>,
+}
+
+impl Mixer {
+    /// Windows is asked this often, which takes well under a millisecond per program.
+    pub const PAUSE: Duration = Duration::from_millis(700);
+
+    pub fn new() -> Self {
+        Self { meters: vec![], ends: Default::default() }
+    }
+
+    pub fn apps(&mut self) -> Vec<(Vec<String>, Level)> {
+        self.meters.clear();
+        let mut out = Vec::new();
+        for (name, s) in controls().unwrap_or_default() {
+            // Programs that ended stay in the list for a while.
+            if unsafe { s.GetState() }.is_ok_and(|x| x == AudioSessionStateExpired) {
+                continue;
+            }
+            let Ok(v) = s.cast::<ISimpleAudioVolume>() else { continue };
+            let level = unsafe {
+                Level { volume: v.GetMasterVolume().unwrap_or(1.0), muted: v.GetMute().is_ok_and(|m| m.as_bool()) }
+            };
+            if let Ok(m) = s.cast() {
+                self.meters.push((name.clone(), m));
+            }
+            out.push((vec![name], level));
+        }
+        out
+    }
+
+    /// How loud it is right now.
+    pub fn peaks(&mut self, want: &[crate::meters::Target]) -> std::collections::HashMap<crate::meters::Target, f32> {
+        use crate::meters::Target;
+        let peak = |m: &IAudioMeterInformation| unsafe { m.GetPeakValue() }.unwrap_or(0.0);
+        want.iter().map(|t| {
+            let v = match t {
+                Target::App(n) => self.meters.iter().filter(|m| m.0 == *n).map(|m| peak(&m.1)).fold(0.0, f32::max),
+                _ => {
+                    let input = *t == Target::Mic;
+                    let e = self.ends.entry(input).or_insert_with(|| (std::time::Instant::now(), end_meter(input)));
+                    // The user may have chosen other speakers.
+                    if e.0.elapsed() > Duration::from_secs(3) {
+                        *e = (std::time::Instant::now(), end_meter(input));
+                    }
+                    e.1.as_ref().map_or(0.0, peak)
+                }
+            };
+            (t.clone(), v)
+        }).collect()
+    }
+}
+
+fn end_meter(input: bool) -> Option<IAudioMeterInformation> {
+    unsafe { enumerator().ok()?.GetDefaultAudioEndpoint(flow(input), eConsole).ok()?.Activate(CLSCTX_ALL, None).ok() }
+}
+
+/// Whether Caps Lock ("caps"), Num Lock ("num") or Scroll Lock ("scroll") is on.
+pub fn lock_key(which: &str) -> Option<bool> {
+    let k = match which {
+        "num" => VK_NUMLOCK,
+        "scroll" => VK_SCROLL,
+        _ => VK_CAPITAL,
+    };
+    Some(unsafe { GetKeyState(k.0 as i32) } & 1 != 0)
 }
 
 // ---------------------------------------------------------------- installed programs
@@ -645,14 +719,53 @@ pub fn capture(cmd: &str) -> Res<String> {
     }
 }
 
-/// Title and artist of what is playing, through the system's media controls.
-pub fn playing() -> Option<(String, String)> {
+fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
     com();
-    let s = Manager::RequestAsync().ok()?.get().ok()?.GetCurrentSession().ok()?;
+    Manager::RequestAsync().ok()?.get().ok()?.GetCurrentSession().ok()
+}
+
+/// What is playing, through the system's media controls.
+pub fn playing() -> Option<Track> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status;
+    let s = session()?;
     let p = s.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = p.Title().ok()?.to_string();
-    (!title.is_empty()).then(|| (title, p.Artist().map(|a| a.to_string()).unwrap_or_default()))
+    if title.is_empty() {
+        return None;
+    }
+    let artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
+    let album = p.AlbumTitle().map(|a| a.to_string()).unwrap_or_default();
+    let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|x| x == Status::Playing);
+    let (mut at, mut length) = (0.0, 0.0);
+    if let Ok(t) = s.GetTimelineProperties() {
+        let secs = |d: windows::core::Result<windows::Foundation::TimeSpan>| d.map_or(0.0, |d| d.Duration as f64 / 1e7);
+        (at, length) = (secs(t.Position()), secs(t.EndTime()));
+        // Players only report the position now and then. Windows counts from 1601 in steps of 100 ns.
+        if let (true, Ok(then)) = (playing, t.LastUpdatedTime()) {
+            let now = std::time::UNIX_EPOCH.elapsed().map_or(0.0, |d| d.as_secs_f64()) + 11_644_473_600.0;
+            let gone = now - then.UniversalTime as f64 / 1e7;
+            if (0.0..86_400.0).contains(&gone) {
+                at += gone;
+            }
+        }
+        if length > 0.0 {
+            at = at.min(length);
+        }
+    }
+    Some(Track { cover: format!("{artist}\n{album}\n{title}"), title, artist, at, length, playing })
+}
+
+/// The picture of the song or album.
+pub fn cover(_: &Track) -> Option<Vec<u8>> {
+    use windows::Storage::Streams::DataReader;
+    let s = session()?.TryGetMediaPropertiesAsync().ok()?.get().ok()?.Thumbnail().ok()?.OpenReadAsync().ok()?.get().ok()?;
+    let n = s.Size().ok()?.min(10 << 20) as u32;
+    let r = DataReader::CreateDataReader(&s.GetInputStreamAt(0).ok()?).ok()?;
+    let got = r.LoadAsync(n).ok()?.get().ok()?;
+    let mut v = vec![0; got as usize];
+    r.ReadBytes(&mut v).ok()?;
+    Some(v)
 }
 
 pub fn needs_setup() -> bool {
@@ -679,6 +792,22 @@ mod tests {
         assert!((0.0..=1.0).contains(&memory()));
         assert!(!running().is_empty());
         is_locked();
+    }
+
+    /// Must also work on a PC without speakers, like the one that builds the installers.
+    #[test]
+    fn sound_and_media_can_be_asked_any_time() {
+        use crate::meters::Target;
+        let mut m = Mixer::new();
+        let apps = m.apps();
+        assert!(apps.iter().all(|a| (0.0..=1.0).contains(&a.1.volume)));
+        let p = m.peaks(&[Target::Out, Target::Mic, Target::App("nothing".into())]);
+        assert!(p.len() == 3 && p.values().all(|v| (0.0..=1.0).contains(v)));
+        assert_eq!(p[&Target::App("nothing".into())], 0.0);
+        if let Some(t) = playing() {
+            cover(&t);
+        }
+        assert!(lock_key("caps").is_some());
     }
 
     #[test]

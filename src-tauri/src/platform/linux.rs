@@ -464,8 +464,8 @@ pub fn change_app(name: &str, c: Change) -> Res {
     if hit { Ok(()) } else { Err(format!("{name} is not playing any sound")) }
 }
 
-/// Calls `f` when a level may have changed. Blocks forever; costs nothing while quiet.
-pub fn watch_audio(f: impl Fn()) {
+/// Calls `f` when a level may have changed, with `true` for the one of a program. Blocks forever; costs nothing while quiet.
+pub fn watch_audio(f: impl Fn(bool)) {
     loop {
         let mut c = command("pactl");
         c.arg("subscribe").env("LC_ALL", "C").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -477,16 +477,130 @@ pub fn watch_audio(f: impl Fn()) {
             })
         };
         if let Ok(mut child) = c.spawn() {
-            f();
+            f(false);
             for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
                 if ["on sink #", "on source #", "on server"].iter().any(|s| line.contains(s)) {
-                    f();
+                    f(false);
+                } else if line.contains("on sink-input #") {
+                    f(true);
                 }
             }
             let _ = child.wait();
         }
         std::thread::sleep(Duration::from_secs(10));
     }
+}
+
+/// Volumes and loudness of the programs that play sound.
+pub struct Mixer {
+    /// Numbers of the sounds of each program.
+    streams: Vec<(String, u64)>,
+    ears: HashMap<(crate::meters::Target, u64), Ear>,
+}
+
+/// Listens to one sound at very low quality, just enough to see how loud it is.
+struct Ear {
+    child: std::process::Child,
+    peak: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Drop for Ear {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Ear {
+    fn new(source: &str) -> Option<Self> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut c = command("parec");
+        c.args(["--raw", "--format=s16le", "--rate=8000", "--channels=1", "--latency-msec=50", "--client-name=S10 Studio", source])
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: prctl is safe to call between fork and exec. The listener ends together with this app.
+        unsafe {
+            c.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            })
+        };
+        let mut child = c.spawn().ok()?;
+        let mut sound = child.stdout.take()?;
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let p = peak.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 800]; // 50 ms
+            while std::io::Read::read_exact(&mut sound, &mut buf).is_ok() {
+                let top = buf.chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
+                p.fetch_max(top as u32, Relaxed);
+            }
+        });
+        Some(Self { child, peak })
+    }
+}
+
+impl Mixer {
+    /// Changes are reported by `watch_audio`, this is only for the program in front.
+    pub const PAUSE: Duration = Duration::from_millis(1500);
+
+    pub fn new() -> Self {
+        Self { streams: vec![], ears: HashMap::new() }
+    }
+
+    pub fn apps(&mut self) -> Vec<(Vec<String>, Level)> {
+        self.streams.clear();
+        let mut out = Vec::new();
+        for s in sink_inputs().unwrap_or_default() {
+            let mut names: Vec<String> = stream_names(&s).map(crate::meters::plain).filter(|n| !n.is_empty()).collect();
+            names.dedup();
+            let Some(first) = names.first() else { continue };
+            self.streams.push((first.clone(), s["index"].as_u64().unwrap_or(0)));
+            let volume = s["volume"].as_object().and_then(|o| o.values().next())
+                .and_then(|v| percent(v["value_percent"].as_str()?)).unwrap_or(1.0);
+            out.push((names, Level { volume, muted: s["mute"].as_bool().unwrap_or(false) }));
+        }
+        out
+    }
+
+    /// The loudest moment since the last call.
+    pub fn peaks(&mut self, want: &[crate::meters::Target]) -> HashMap<crate::meters::Target, f32> {
+        use crate::meters::Target;
+        let mut keys = Vec::new();
+        for t in want {
+            match t {
+                Target::App(n) => keys.extend(self.streams.iter().filter(|s| s.0 == *n).map(|s| (t.clone(), s.1))),
+                _ => keys.push((t.clone(), 0)),
+            }
+        }
+        self.ears.retain(|k, _| keys.contains(k));
+        let mut out = HashMap::new();
+        for k in keys {
+            if !self.ears.contains_key(&k) {
+                let source = match k.0 {
+                    Target::Out => "--device=@DEFAULT_MONITOR@".into(),
+                    Target::Mic => "--device=@DEFAULT_SOURCE@".into(),
+                    Target::App(_) => format!("--monitor-stream={}", k.1),
+                };
+                if let Some(e) = Ear::new(&source) {
+                    self.ears.insert(k.clone(), e);
+                }
+            }
+            let v = self.ears.get(&k).map_or(0, |e| e.peak.swap(0, std::sync::atomic::Ordering::Relaxed)) as f32 / 32768.0;
+            let old = out.entry(k.0).or_insert(0.0f32);
+            *old = old.max(v);
+        }
+        out
+    }
+}
+
+/// Whether Caps Lock ("caps"), Num Lock ("num") or Scroll Lock ("scroll") is on.
+pub fn lock_key(which: &str) -> Option<bool> {
+    let end = format!("::{which}lock");
+    let mut leds = fs::read_dir("/sys/class/leds").ok()?.flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(&end))
+        .filter_map(|e| Some(fs::read_to_string(e.path().join("brightness")).ok()?.trim() != "0")).peekable();
+    leds.peek()?;
+    Some(leds.any(|on| on))
 }
 
 // ---------------------------------------------------------------- installed programs
@@ -814,8 +928,8 @@ pub fn capture(cmd: &str) -> Res<String> {
     output("sh", &["-c", cmd])
 }
 
-/// Title and artist of what is playing, through the desktop's media interface.
-pub fn playing() -> Option<(String, String)> {
+/// What is playing, through the desktop's media interface.
+pub fn playing() -> Option<Track> {
     use zbus::{blocking::{fdo::DBusProxy, Connection, Proxy}, zvariant::{Array, OwnedValue}};
     static C: Mutex<Option<Connection>> = Mutex::new(None);
     let c = {
@@ -834,7 +948,36 @@ pub fn playing() -> Option<(String, String)> {
     let title = m.get("xesam:title").and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default();
     let artist = m.get("xesam:artist").and_then(|v| v.downcast_ref::<Array>().ok())
         .and_then(|a| a.iter().next().and_then(|v| v.downcast_ref::<String>().ok())).unwrap_or_default();
-    (!title.is_empty()).then_some((title, artist))
+    let micros = |v: Option<i64>| v.unwrap_or(0).max(0) as f64 / 1e6;
+    let length = m.get("mpris:length")
+        .and_then(|v| v.downcast_ref::<i64>().ok().or_else(|| v.downcast_ref::<u64>().ok().map(|n| n as i64)));
+    (!title.is_empty()).then(|| Track {
+        title,
+        artist,
+        cover: m.get("mpris:artUrl").and_then(|v| v.downcast_ref::<String>().ok()).unwrap_or_default(),
+        at: micros(p.get_property("Position").ok()),
+        length: micros(length),
+        playing: state(p) == "Playing",
+    })
+}
+
+/// The picture of the song or album.
+pub fn cover(t: &Track) -> Option<Vec<u8>> {
+    if let Some(path) = t.cover.strip_prefix("file://") {
+        let mut out = Vec::new();
+        let b = path.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let hex = (b[i] == b'%').then(|| path.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
+            out.push(hex.unwrap_or(b[i]));
+            i += if hex.is_some() { 3 } else { 1 };
+        }
+        return fs::read(PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out))).ok();
+    }
+    if !t.cover.starts_with("http") {
+        return None;
+    }
+    crate::web::agent(10).get(&t.cover).call().ok()?.body_mut().with_config().limit(10 << 20).read_to_vec().ok()
 }
 
 // ---------------------------------------------------------------- one-time device permissions

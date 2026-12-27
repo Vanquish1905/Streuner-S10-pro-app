@@ -68,6 +68,120 @@ pub struct Live {
     /// Large text in place of the icon, e.g. the time.
     pub big: Option<String>,
     pub bar: Option<f32>,
+    /// Shows `bar` as a ring around the text.
+    pub ring: bool,
+    /// How loud it is right now, inside the bar.
+    pub loud: Option<u8>,
+    /// The icon of a program, small above the large text.
+    pub logo: Option<Pic>,
+    /// Fills the whole tile, e.g. an album cover.
+    pub pic: Option<Pic>,
+    pub art: Option<Art>,
+    /// Which picture of a moving one.
+    pub frame: Option<usize>,
+}
+
+/// A picture that is cheap to copy and compare.
+#[derive(Clone)]
+pub struct Pic(u64, Arc<RgbaImage>);
+
+impl Pic {
+    pub fn new(img: &DynamicImage) -> Self {
+        use std::hash::{Hash, Hasher};
+        let img = img.to_rgba8();
+        let mut h = std::hash::DefaultHasher::new();
+        img.as_raw().hash(&mut h);
+        Self(h.finish(), Arc::new(img))
+    }
+}
+impl PartialEq for Pic {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl std::fmt::Debug for Pic {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Pic({})", self.0)
+    }
+}
+
+/// Things that are drawn instead of written.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Art {
+    /// Values from 0 to 100, the newest last.
+    Graph(Vec<u8>),
+    /// Hour, minute and second of a clock with hands.
+    Hands(u32, u32, Option<u32>),
+    /// 0.0 is new moon, 0.5 is full moon.
+    Moon(f32),
+    /// Loudness from 0 to `meters::STEPS`.
+    Level(u8),
+}
+
+/// How many values a graph keeps.
+pub const GRAPH: usize = 40;
+
+fn draw_art(a: &Art, w: f32, h: f32, tint: Rgba<u8>) -> String {
+    let [r, g, b, _] = tint.0;
+    let c = format!("#{r:02x}{g:02x}{b:02x}");
+    let (cx, cy, rad) = (w / 2.0, h / 2.0, w.min(h) / 2.0 - 6.0);
+    let mut s = String::new();
+    match a {
+        Art::Graph(v) => {
+            // Text sits on top, so the graph uses the lower part.
+            let (top, low) = (h * 0.42, h - 2.0);
+            let step = w / (GRAPH - 1) as f32;
+            let from = w - step * v.len().saturating_sub(1) as f32;
+            let at = |i: usize, v: u8| format!("{:.1},{:.1}", from + step * i as f32, low - (low - top) * v.min(100) as f32 / 100.0);
+            let line: Vec<String> = v.iter().enumerate().map(|(i, v)| at(i, *v)).collect();
+            if line.len() > 1 {
+                let l = line.join(" ");
+                s += &format!("<polygon points='{from:.1},{h} {l} {w},{h}' fill='#5b8cff' fill-opacity='.35'/>\
+                    <polyline points='{l}' fill='none' stroke='#5b8cff' stroke-width='2.5' stroke-linejoin='round'/>");
+            }
+        }
+        Art::Hands(hour, min, sec) => {
+            for i in 0..12 {
+                let (sn, cs) = (i as f32 * std::f32::consts::TAU / 12.0).sin_cos();
+                let inner = rad - if i % 3 == 0 { 9.0 } else { 5.0 };
+                s += &format!("<line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='{c}' stroke-opacity='.6' stroke-width='{}' stroke-linecap='round'/>",
+                    cx + sn * inner, cy - cs * inner, cx + sn * rad, cy - cs * rad, if i % 3 == 0 { 3.5 } else { 2 as f32 });
+            }
+            let mut hand = |turn: f32, len: f32, width: f32, color: &str| {
+                let (sn, cs) = (turn * std::f32::consts::TAU).sin_cos();
+                s += &format!("<line x1='{:.1}' y1='{:.1}' x2='{:.1}' y2='{:.1}' stroke='{color}' stroke-width='{width}' stroke-linecap='round'/>",
+                    cx - sn * rad * 0.1, cy + cs * rad * 0.1, cx + sn * rad * len, cy - cs * rad * len);
+            };
+            hand((*hour as f32 + *min as f32 / 60.0) / 12.0, 0.5, 6.0, &c);
+            hand(*min as f32 / 60.0, 0.78, 4.0, &c);
+            if let Some(x) = sec {
+                hand(*x as f32 / 60.0, 0.85, 2.0, "#ff5464");
+            }
+            s += &format!("<circle cx='{cx}' cy='{cy}' r='4' fill='#ff5464'/>");
+        }
+        Art::Moon(phase) => {
+            s += &format!("<circle cx='{cx}' cy='{cy}' r='{rad}' fill='#2c313d'/>");
+            // The lit side is one half circle plus or minus half an ellipse.
+            let k = (phase * std::f32::consts::TAU).cos();
+            let rx = (k.abs() * rad).max(0.01);
+            let (top, bottom) = (cy - rad, cy + rad);
+            let waxing = *phase < 0.5;
+            let outer = if waxing { 1 } else { 0 };
+            let inner = if (k > 0.0) == waxing { 0 } else { 1 };
+            s += &format!("<path d='M{cx} {top} A{rad} {rad} 0 0 {outer} {cx} {bottom} A{rx} {rad} 0 0 {inner} {cx} {top}Z' fill='#f4f0dc'/>");
+        }
+        Art::Level(n) => {
+            let all = crate::meters::STEPS;
+            let step = (w - 16.0) / all as f32;
+            for i in 0..all {
+                let color = if i >= *n { "#2c313d" } else if i >= all - 2 { "#ff5464" } else if i >= all - 5 { "#ffc857" } else { "#3ddc84" };
+                let high = (h - 16.0) * (0.25 + 0.75 * i as f32 / (all - 1) as f32);
+                s += &format!("<rect x='{:.1}' y='{:.1}' width='{:.1}' height='{high:.1}' rx='1.5' fill='{color}'/>",
+                    8.0 + step * i as f32, h - 8.0 - high, step - 2.0);
+            }
+        }
+    }
+    format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {w} {h}'>{s}</svg>")
 }
 
 pub const RED: Rgba<u8> = Rgba([255, 84, 100, 255]);
@@ -88,11 +202,18 @@ pub struct Renderer {
     store: Store,
     cache: Mutex<HashMap<IconKey, Option<Arc<RgbaImage>>>>,
     panels: Mutex<HashMap<String, Option<Arc<RgbaImage>>>>,
+    /// Moving pictures: when each frame ends (in ms) and what it looks like. Empty while loading or if it doesn't move.
+    films: Mutex<HashMap<String, Film>>,
 }
+
+type Film = Arc<Vec<(u64, RgbaImage)>>;
+
+/// The deck gets at most ten pictures a second.
+pub const FRAME: u64 = 100;
 
 impl Renderer {
     pub fn new(store: Store) -> Self {
-        Self { store, cache: Default::default(), panels: Default::default() }
+        Self { store, cache: Default::default(), panels: Default::default(), films: Default::default() }
     }
 
     /// `size` is the box the icon has to fit in.
@@ -151,7 +272,66 @@ impl Renderer {
         img
     }
 
+    /// Whether this picture still has to be loaded with `load_film`.
+    pub fn new_film(&self, name: &str) -> bool {
+        let mut f = self.films.lock().unwrap();
+        if f.contains_key(name) {
+            return false;
+        }
+        if f.len() >= 8 {
+            f.clear(); // up to 6 MB each
+        }
+        f.insert(name.into(), Default::default());
+        true
+    }
+
+    pub fn load_film(&self, name: &str) {
+        use image::AnimationDecoder;
+        let data = name.strip_prefix("file:").and_then(|f| self.store.asset(f)).and_then(|p| std::fs::read(p).ok());
+        let Some(mut dec) = data.and_then(|d| image::codecs::gif::GifDecoder::new(std::io::Cursor::new(d)).ok()) else { return };
+        let mut lim = image::Limits::default();
+        lim.max_image_width = Some(4000);
+        lim.max_image_height = Some(4000);
+        if image::ImageDecoder::set_limits(&mut dec, lim).is_err() {
+            return;
+        }
+        let (mut out, mut end, mut shown) = (Vec::new(), 0u64, 0u64);
+        for f in dec.into_frames().map_while(Result::ok) {
+            let (n, d) = f.delay().numer_denom_ms();
+            let ms = (n / d.max(1)) as u64;
+            end += if ms < 20 { 100 } else { ms }; // like browsers do
+            // Frames that would be too short to be sent are left out.
+            if end >= shown + FRAME {
+                let i = DynamicImage::ImageRgba8(f.into_buffer());
+                out.push((end, if i.width().max(i.height()) > 112 { i.thumbnail(112, 112) } else { i }.into_rgba8()));
+                shown = end;
+            }
+            if out.len() >= 120 {
+                break;
+            }
+        }
+        if out.len() > 1 {
+            self.films.lock().unwrap().insert(name.into(), Arc::new(out));
+        }
+    }
+
+    /// The frame to show after `ms`, if this picture moves.
+    pub fn frame(&self, name: &str, ms: u64) -> Option<usize> {
+        let f = self.films.lock().unwrap().get(name)?.clone();
+        let at = ms % f.last()?.0;
+        f.iter().position(|x| at < x.0)
+    }
+
+    fn film_icon(&self, name: &str, i: usize, size: u32) -> Option<Arc<RgbaImage>> {
+        let f = self.films.lock().unwrap().get(name)?.clone();
+        let img = &f.get(i)?.1;
+        let k = size as f32 / img.width().max(img.height()) as f32;
+        let to = |n: u32| ((n as f32 * k).round() as u32).max(1);
+        Some(Arc::new(imageops::resize(img, to(img.width()), to(img.height()), imageops::FilterType::Triangle)))
+    }
+
     pub fn forget_pictures(&self) {
+        self.films.lock().unwrap().clear();
         self.cache.lock().unwrap().clear();
         self.panels.lock().unwrap().clear();
     }
@@ -192,13 +372,61 @@ impl Renderer {
             None => Rgba([255, 255, 255, 255]),
         };
 
+        // A moving picture is drawn from its current frame.
+        let find = |size: u32| match live.frame.and_then(|f| self.film_icon(&name, f, size)) {
+            Some(i) => Some(i),
+            None => self.icon(&name, size, tint),
+        };
+
         let title = t.title.trim();
         let title_h = if title.is_empty() { 0 } else { self.title_height(t, w) };
-        let area_h = h as i64 - title_h as i64 - if live.bar.is_some() { 12 } else { 0 };
+        let area_h = h as i64 - title_h as i64 - match live.bar {
+            Some(_) if live.ring => 0,
+            Some(_) if live.loud.is_some() => 18,
+            Some(_) => 12,
+            None => 0,
+        };
         let area_y = if t.title_pos == "top" { title_h as i64 } else { 0 };
 
+        if let Some(p) = &live.pic {
+            let full = DynamicImage::ImageRgba8((*p.1).clone()).resize_to_fill(w, h, imageops::FilterType::Triangle).into_rgba8();
+            imageops::overlay(&mut img, &full, 0, 0);
+            if live.big.is_some() {
+                img.pixels_mut().for_each(|p| (0..3).for_each(|i| p.0[i] = (p.0[i] as u16 * 2 / 5) as u8)); // readable text
+            }
+        }
+        if let Some(a) = &live.art {
+            let s = draw_art(a, w as f32, area_h.max(20) as f32, tint);
+            if let Some(i) = svg(s.as_bytes(), w.max(area_h.max(20) as u32)) {
+                imageops::overlay(&mut img, &i, 0, area_y);
+            }
+        }
+        let ring = live.bar.filter(|_| live.ring);
+        if let Some(v) = ring {
+            let (aw, ah) = (w as f32, area_h.max(20) as f32);
+            let r = aw.min(ah) / 2.0 - 7.0;
+            let all = r * std::f32::consts::TAU;
+            let Rgba([cr, cg, cb, _]) = if live.on { on_color } else { Rgba([91, 140, 255, 255]) };
+            let arc = |c: String, o: f32, len: f32| format!(
+                "<circle cx='{x}' cy='{y}' r='{r}' fill='none' stroke='{c}' stroke-opacity='{o}' stroke-width='8' \
+                 stroke-dasharray='{len:.1} {all:.1}' transform='rotate(-90 {x} {y})'/>", x = aw / 2.0, y = ah / 2.0);
+            let s = format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {aw} {ah}'>{}{}</svg>",
+                arc("#fff".into(), 0.18, all), arc(format!("#{cr:02x}{cg:02x}{cb:02x}"), 1.0, all * v.clamp(0.0, 1.0)));
+            if let Some(i) = svg(s.as_bytes(), aw.max(ah) as u32) {
+                imageops::overlay(&mut img, &i, 0, area_y);
+            }
+        }
+
         if let Some(big) = &live.big {
-            let small = live.icon.as_ref().and_then(|n| self.icon(n, area_h.clamp(20, 90) as u32 * 2 / 5, tint));
+            // An icon the user chose, the program's icon, or one that belongs to the value.
+            let room = area_h.clamp(20, 90) as u32 * 2 / 5;
+            let small = match (&live.logo, &live.icon) {
+                _ if ring.is_some() || live.pic.is_some() || live.art.is_some() => None,
+                _ if custom => find(room),
+                (Some(p), _) => Some(Arc::new(DynamicImage::ImageRgba8((*p.1).clone()).thumbnail(room, room).into_rgba8())),
+                (_, Some(n)) => self.icon(n, room, tint),
+                _ => None,
+            };
             let (area_y, area_h) = match &small {
                 Some(ic) => {
                     let at = area_y + (area_h * 6 / 100).max(2);
@@ -215,15 +443,23 @@ impl Renderer {
                 2 => 30.0,
                 _ => 24.0,
             };
+            let max = match (&live.art, ring) {
+                (_, Some(_)) => max.min(24.0),
+                (Some(Art::Graph(_)), _) => max.min(26.0),
+                _ => max,
+            };
+            // Above a graph there is less room.
+            let (area_y, area_h) = if matches!(live.art, Some(Art::Graph(_))) { (area_y + 4, area_h * 42 / 100) } else { (area_y, area_h) };
+            let wide = if ring.is_some() { area_h as f32 - 34.0 } else { w as f32 - 12.0 };
             let max = max.min(area_h as f32 / lines.len().max(1) as f32 / 1.12);
-            let size = lines.iter().map(|l| fit(l, w as f32 - 12.0, max)).fold(max, f32::min);
+            let size = lines.iter().map(|l| fit(l, wide, max)).fold(max, f32::min);
             let lh = size * 1.12;
             let mut y = area_y as f32 + (area_h as f32 - lh * lines.len() as f32) / 2.0;
             for l in lines {
-                text(&mut img, l, size, y, if live.on { on_color } else { tint }, wall.is_some());
+                text(&mut img, l, size, y, if live.on { on_color } else { tint }, wall.is_some() || live.pic.is_some());
                 y += lh;
             }
-        } else if !name.is_empty() {
+        } else if !name.is_empty() && live.pic.is_none() && live.art.is_none() {
             let photo = name.starts_with("file:");
             let base = match (title_h > 0, photo) {
                 _ if t.title_pos == "middle" => 100.0,
@@ -233,7 +469,7 @@ impl Renderer {
                 (false, false) => 68.0,
             };
             let size = (base * t.icon_scale.clamp(20, 250) as f32 / 100.0) as u32;
-            if let Some(ic) = self.icon(&name, size, tint) {
+            if let Some(ic) = find(size) {
                 let (iw, ih) = (ic.width() as i64, ic.height() as i64);
                 let y = if t.title_pos == "middle" { 0 } else { area_y };
                 let ah = if t.title_pos == "middle" { h as i64 } else { area_h };
@@ -246,7 +482,19 @@ impl Renderer {
                 imageops::overlay(&mut img, &*ic, w as i64 - 26, 10);
             }
         }
-        if let Some(v) = live.bar {
+        if let (Some(v), Some(loud), None) = (live.bar, live.loud, ring) {
+            // The set volume as a track, and inside it how loud it is right now.
+            let (y, all) = ((area_y + area_h) as f32 + 3.0, w as f32 - 24.0);
+            rounded(&mut img, 12.0, y, all, 11.0, Rgba([255, 255, 255, 45]));
+            let full = all * v.clamp(0.0, 1.0);
+            if full >= 1.0 {
+                rounded(&mut img, 12.0, y, full.max(11.0), 11.0, if live.on { RED } else { Rgba([64, 92, 160, 255]) });
+                let now = (full - 6.0) * loud as f32 / crate::meters::STEPS as f32;
+                if now >= 1.0 {
+                    rounded(&mut img, 15.0, y + 3.0, now.max(5.0), 5.0, GREEN);
+                }
+            }
+        } else if let (Some(v), None) = (live.bar, ring) {
             let y = area_y + area_h;
             rounded(&mut img, 14.0, y as f32 + 2.0, w as f32 - 28.0, 6.0, Rgba([255, 255, 255, 50]));
             let full = (w as f32 - 28.0) * v.clamp(0.0, 1.0);
@@ -268,7 +516,7 @@ impl Renderer {
             };
             let c = color(&t.title_color).unwrap_or(Rgba([255; 4]));
             for l in &lines {
-                text(&mut img, l, size, y, c, wall.is_some() || t.title_pos == "middle");
+                text(&mut img, l, size, y, c, wall.is_some() || live.pic.is_some() || t.title_pos == "middle");
                 y += lh;
             }
         }
@@ -319,6 +567,11 @@ pub fn decode(data: &[u8], size: u32) -> Option<DynamicImage> {
     lim.max_alloc = Some(256 << 20);
     r.limits(lim);
     r.decode().ok()
+}
+
+/// Only as large as needed to fill `w` x `h`.
+pub fn shrink(i: DynamicImage, w: u32, h: u32) -> DynamicImage {
+    if i.width() > w && i.height() > h { i.resize_to_fill(w, h, imageops::FilterType::Triangle) } else { i }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -466,6 +719,59 @@ mod tests {
             let j = encode(&img, 9000);
             assert!(j.len() <= 9000 && image::load_from_memory(&j).is_ok());
         }
+    }
+
+    #[test]
+    fn everything_drawn_fits_every_tile() {
+        let r = renderer("art");
+        let pic = Pic::new(&DynamicImage::ImageRgba8(RgbaImage::from_pixel(300, 50, Rgba([200, 0, 0, 255]))));
+        let mut all: Vec<Live> = (0..=crate::meters::STEPS).map(|i| Live { art: Some(Art::Level(i)), ..Default::default() }).collect();
+        all.extend((0..=20).map(|i| Live { art: Some(Art::Moon(i as f32 / 20.0)), ..Default::default() }));
+        for n in [0, 1, 2, GRAPH] {
+            all.push(Live { art: Some(Art::Graph(vec![100; n])), big: Some("5%".into()), ..Default::default() });
+        }
+        all.push(Live { art: Some(Art::Hands(11, 59, Some(59))), ..Default::default() });
+        for v in [0.0, 0.01, 1.0, 3.0] {
+            let l = Live { bar: Some(v), big: Some("Name\n5%".into()), logo: Some(pic.clone()), pic: Some(pic.clone()), ..Default::default() };
+            all.extend([Live { ring: true, ..l.clone() }, Live { loud: Some(crate::meters::STEPS), ..l.clone() }, l]);
+        }
+        for title in ["", "Two\nlines"] {
+            for size in [16, 48] {
+                let t = Tile { title: title.into(), title_size: size, ..Default::default() };
+                for l in &all {
+                    for i in [0, protocol::KEYS] {
+                        assert_eq!(r.tile(i, Some(&t), "", l).dimensions(), protocol::tile_size(i));
+                    }
+                }
+            }
+        }
+        // The full moon is bright in the middle, the new moon is dark.
+        let mid = |p: f32| r.tile(0, Some(&Tile::default()), "", &Live { art: Some(Art::Moon(p)), ..Default::default() }).get_pixel(56, 56).0[0];
+        assert!(mid(0.5) > 200 && mid(0.0) < 100);
+        let side = |p: f32, x| r.tile(0, Some(&Tile::default()), "", &Live { art: Some(Art::Moon(p)), ..Default::default() }).get_pixel(x, 56).0[0];
+        assert!(side(0.25, 80) > 200 && side(0.25, 30) < 100 && side(0.75, 80) < 100 && side(0.75, 30) > 200);
+        assert!(side(0.1, 30) < 100 && side(0.4, 40) > 200 && side(0.6, 70) > 200 && side(0.9, 70) < 100);
+    }
+
+    #[test]
+    fn moving_pictures_run() {
+        let r = renderer("film");
+        let mut gif = Vec::new();
+        {
+            let mut e = image::codecs::gif::GifEncoder::new(&mut gif);
+            for c in [10u8, 250] {
+                let f = RgbaImage::from_pixel(200, 100, Rgba([c, c, c, 255]));
+                e.encode_frame(image::Frame::from_parts(f, 0, 0, image::Delay::from_numer_denom_ms(200, 1))).unwrap();
+            }
+        }
+        let name = format!("file:{}", r.store.add_asset(&gif, "gif").unwrap());
+        assert!(r.new_film(&name) && !r.new_film(&name));
+        assert_eq!(r.frame(&name, 0), None);
+        r.load_film(&name);
+        assert_eq!([0, 199, 200, 399, 400].map(|t| r.frame(&name, t)), [Some(0), Some(0), Some(1), Some(1), Some(0)]);
+        let t = Tile { icon: name, ..Default::default() };
+        let at = |f| r.tile(0, Some(&t), "", &Live { frame: Some(f), ..Default::default() }).get_pixel(56, 56).0[0];
+        assert!(at(0) < 60 && at(1) > 200);
     }
 
     #[test]

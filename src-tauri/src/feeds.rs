@@ -11,15 +11,16 @@ use crate::{
     config::Action,
     hub::Shared,
     platform::{self as os, Res},
-    render::Live,
+    render::{self, Art, Live, Pic, GRAPH},
     web,
 };
 
 /// Seconds between two refreshes, or `None` for tiles that don't ask anything.
 pub fn every(a: &Action) -> Option<u64> {
     Some(match a.kind.as_str() {
-        "info.window" => 1,
-        "info.net" | "info.playing" => 2,
+        "info.window" | "info.locks" | "info.progress" => 1,
+        "info.net" | "info.playing" | "info.cover" | "info.graph" => 2,
+        "info.slideshow" => a.num("every", 30.0).clamp(3.0, 86400.0) as u64,
         "ha.toggle" | "ha.brightness" | "ha.climate" | "ha.cover" | "ha.media" | "ha.state" => 3,
         "info.gpu" | "info.ping" => 5,
         "info.disk" | "info.battery" | "info.uptime" => 30,
@@ -64,12 +65,32 @@ pub fn fetch(hub: &Shared, a: &Action) -> Res<Live> {
         "info.net" => Ok(net(a.str("show"))),
         "info.playing" => Ok(match os::playing() {
             None => Live::default(),
-            Some((t, by)) => big(match a.str("show") {
+            Some(os::Track { title: t, artist: by, .. }) => big(match a.str("show") {
                 "title" => os::lines(&t, 11, 3),
                 "artist" => os::lines(&by, 11, 3),
                 _ => [os::lines(&t, 12, 2), os::lines(&by, 12, 1)].join("\n").trim().to_string(),
             }),
         }),
+        "info.progress" => Ok(match os::playing() {
+            None => Live::default(),
+            Some(t) => {
+                let left = a.str("show") == "left" && t.length > 0.0;
+                let s = if left { t.length - t.at } else { t.at }.max(0.0) as u64;
+                let time = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
+                Live { bar: (t.length > 0.0).then(|| (t.at / t.length) as f32), ..big(format!("{}{time}", if left { "-" } else { "" })) }
+            }
+        }),
+        "info.cover" => Ok(os::playing().map_or(Live::default(), |t| Live {
+            big: a.bool("text").then(|| [os::lines(&t.title, 12, 2), os::lines(&t.artist, 12, 1)].join("\n").trim().to_string()),
+            pic: cover(&t),
+            ..Default::default()
+        })),
+        "info.graph" => graph(a.str("what")),
+        "info.slideshow" => slideshow(a),
+        "info.locks" => {
+            let on = os::lock_key(match a.str("which") { "" => "caps", w => w });
+            Ok(Live { on: on.ok_or("This keyboard doesn't tell")?, ..Default::default() })
+        }
         "info.gpu" => gpu(a.str("show")),
         "info.ping" => ping(&need(a, "host")?),
         "info.disk" => {
@@ -100,6 +121,101 @@ pub fn fetch(hub: &Shared, a: &Action) -> Res<Live> {
     }
 }
 
+/// The last cover is kept, because it is asked for every two seconds.
+fn cover(t: &os::Track) -> Option<Pic> {
+    static LAST: Mutex<Option<(String, Option<Pic>, Instant)>> = Mutex::new(None);
+    let key = format!("{}\n{}\n{}", t.title, t.artist, t.cover);
+    let mut last = LAST.lock().unwrap();
+    if let Some((k, p, when)) = &*last {
+        // Players often deliver the picture a little later than the title.
+        if *k == key && (p.is_some() || when.elapsed() > Duration::from_secs(12)) {
+            return p.clone();
+        }
+    }
+    let since = last.as_ref().filter(|l| l.0 == key).map_or_else(Instant::now, |l| l.2);
+    let p = os::cover(t).and_then(|b| render::decode(&b, 176)).map(|i| Pic::new(&i.resize(176, 176, image::imageops::FilterType::Triangle)));
+    *last = Some((key, p.clone(), since));
+    p
+}
+
+fn slideshow(a: &Action) -> Res<Live> {
+    static AT: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+    let dir = need(a, "path")?;
+    let mut all: Vec<_> = std::fs::read_dir(&dir).map_err(|_| "The folder with pictures was not found")?.flatten().map(|f| f.path())
+        .filter(|f| f.extension().is_some_and(|e| {
+            ["png", "jpg", "jpeg", "webp", "gif", "bmp"].contains(&e.to_string_lossy().to_lowercase().as_str())
+        })).collect();
+    all.sort();
+    if all.is_empty() {
+        return Err("There are no pictures in this folder".into());
+    }
+    let mut at = AT.lock().unwrap();
+    let n = at.get_or_insert_with(HashMap::new).entry(key(a)).or_default();
+    if a.str("order") == "random" && all.len() > 1 {
+        *n += 1 + crate::actions::random() % (all.len() - 1); // never the same one twice
+    } else {
+        *n += 1;
+    }
+    let file = all[(*n - 1) % all.len()].clone();
+    drop(at);
+    if std::fs::metadata(&file).map_or(0, |m| m.len()) > 60 << 20 {
+        return Ok(big("–"));
+    }
+    let img = std::fs::read(&file).ok().and_then(|b| render::decode(&b, 176));
+    Ok(img.map_or_else(|| big("–"), |i| Live { pic: Some(Pic::new(&render::shrink(i, 176, 112))), ..Default::default() }))
+}
+
+fn cpu() -> f32 {
+    static LAST: Mutex<Option<(Instant, (u64, u64), f32)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now = os::cpu_times();
+    let v = match *last {
+        Some((t, _, v)) if t.elapsed() < Duration::from_millis(900) => return v,
+        Some((_, old, v)) => {
+            let all = now.1.saturating_sub(old.1);
+            if all > 0 { (now.0.saturating_sub(old.0) as f32 / all as f32).clamp(0.0, 1.0) } else { v }
+        }
+        None => 0.0,
+    };
+    *last = Some((Instant::now(), now, v));
+    v
+}
+
+fn graph(what: &str) -> Res<Live> {
+    static ALL: Mutex<Option<HashMap<String, Vec<f32>>>> = Mutex::new(None);
+    let part = |v: f32| (v * 100.0, format!("{}%", (v * 100.0).round()));
+    let (v, text) = match what {
+        "ram" => part(os::memory()),
+        "gpu" => match gpu("load")?.bar {
+            Some(v) => part(v),
+            None => return Ok(big("–")),
+        },
+        "down" | "up" => {
+            let s = speeds();
+            let s = if what == "up" { s.1 } else { s.0 };
+            (s as f32, format!("{}/s", size(s)))
+        }
+        "ping" => match ping("one.one.one.one")?.big {
+            Some(t) => (t.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0.0), t),
+            None => return Ok(big("–")),
+        },
+        _ => part(cpu()),
+    };
+    let mut all = ALL.lock().unwrap();
+    let past = all.get_or_insert_with(HashMap::new).entry(what.into()).or_default();
+    past.push(v);
+    if past.len() > GRAPH {
+        past.remove(0);
+    }
+    // Percentages have a fixed height, everything else fills the graph.
+    let top = match what {
+        "down" | "up" => past.iter().copied().fold(100_000.0, f32::max),
+        "ping" => past.iter().copied().fold(50.0, f32::max),
+        _ => 100.0,
+    };
+    Ok(Live { art: Some(Art::Graph(past.iter().map(|v| (v / top * 100.0).round() as u8).collect())), ..big(text) })
+}
+
 /// Follows a path such as `main.temp` or `items.0.name` through a JSON answer.
 fn pick(body: &str, path: &str) -> String {
     if path.trim().is_empty() {
@@ -117,13 +233,14 @@ fn pick(body: &str, path: &str) -> String {
     }
 }
 
-fn net(show: &str) -> Live {
+/// Bytes per second, received and sent.
+fn speeds() -> (f64, f64) {
     /// Time and counters of the last look, and the speed that came out of it.
     type Last = (Instant, (u64, u64), (f64, f64));
     static LAST: Mutex<Option<Last>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
     let now = os::net_bytes();
-    let speed = match *last {
+    match *last {
         // Two tiles that ask at the same moment share one measurement.
         Some((t, _, speed)) if t.elapsed() < Duration::from_millis(900) => speed,
         Some((t, old, _)) => {
@@ -136,7 +253,11 @@ fn net(show: &str) -> Live {
             *last = Some((Instant::now(), now, (0.0, 0.0)));
             (0.0, 0.0)
         }
-    };
+    }
+}
+
+fn net(show: &str) -> Live {
+    let speed = speeds();
     big(match show {
         "down" => format!("{}\n/s", size(speed.0)),
         "up" => format!("{}\n/s", size(speed.1)),
@@ -194,9 +315,9 @@ fn weather(place: &str, fahrenheit: bool, show: &str) -> Res<Live> {
         }
     };
     let v = get("https://api.open-meteo.com/v1/forecast", &[
-        ("latitude", &lat.to_string()), ("longitude", &lon.to_string()), ("timezone", "auto"), ("forecast_days", "1"),
-        ("current", "temperature_2m,weather_code,wind_speed_10m,is_day"),
-        ("daily", "temperature_2m_max,temperature_2m_min,precipitation_probability_max"),
+        ("latitude", &lat.to_string()), ("longitude", &lon.to_string()), ("timezone", "auto"), ("forecast_days", "2"),
+        ("current", "temperature_2m,weather_code,wind_speed_10m,is_day,apparent_temperature,relative_humidity_2m"),
+        ("daily", "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code,sunrise,sunset"),
         ("temperature_unit", if fahrenheit { "fahrenheit" } else { "celsius" }),
     ])?;
     Ok(forecast(&v, show))
@@ -205,7 +326,9 @@ fn weather(place: &str, fahrenheit: bool, show: &str) -> Res<Live> {
 fn forecast(v: &Value, show: &str) -> Live {
     let n = |v: &Value| v.as_f64().map_or("–".to_string(), |x| format!("{}", x.round()));
     let (c, d) = (&v["current"], &v["daily"]);
-    let icon = match (c["weather_code"].as_u64().unwrap_or(3), c["is_day"] != 0) {
+    // "2026-12-27T07:44"
+    let time = |v: &Value| v.as_str().and_then(|s| s.split_once('T')).map_or("–".to_string(), |x| x.1.into());
+    let sky = |code: &Value, day: bool| match (code.as_u64().unwrap_or(3), day) {
         (0 | 1, true) => "sun",
         (0 | 1, false) => "moon",
         (2, true) => "cloud-sun",
@@ -217,7 +340,13 @@ fn forecast(v: &Value, show: &str) -> Live {
         (95..=99, _) => "cloud-lightning",
         _ => "cloud-rain",
     };
+    let icon = sky(&c["weather_code"], c["is_day"] != 0);
     let (icon, text) = match show {
+        "feels" => ("thermometer-sun", format!("{}°", n(&c["apparent_temperature"]))),
+        "humidity" => ("droplets", format!("{}%", n(&c["relative_humidity_2m"]))),
+        "tomorrow" => (sky(&d["weather_code"][1], true), format!("{}° / {}°", n(&d["temperature_2m_max"][1]), n(&d["temperature_2m_min"][1]))),
+        "sunrise" => ("sunrise", time(&d["sunrise"][0])),
+        "sunset" => ("sunset", time(&d["sunset"][0])),
         "range" => ("thermometer", format!("{}° / {}°", n(&d["temperature_2m_max"][0]), n(&d["temperature_2m_min"][0]))),
         "rain" => ("umbrella", format!("{}%", n(&d["precipitation_probability_max"][0]))),
         "wind" => ("wind", format!("{} km/h", n(&c["wind_speed_10m"]))),
@@ -251,11 +380,36 @@ mod tests {
     #[test]
     fn weather_answers() {
         let v = json!({"current": {"temperature_2m": 21.4, "weather_code": 61, "is_day": 1},
-            "daily": {"temperature_2m_max": [25.2], "temperature_2m_min": [11.0], "precipitation_probability_max": [80]}});
+            "daily": {"temperature_2m_max": [25.2], "temperature_2m_min": [11.0], "precipitation_probability_max": [80],
+                "sunset": ["2026-07-01T20:58"], "weather_code": [61, 0]}});
         let l = forecast(&v, "");
         assert_eq!((l.big.as_deref(), l.icon.as_deref()), (Some("21°"), Some("lucide:cloud-rain")));
         assert_eq!(forecast(&v, "range").big.as_deref(), Some("25° / 11°"));
+        assert_eq!(forecast(&v, "sunset").big.as_deref(), Some("20:58"));
+        assert_eq!(forecast(&v, "tomorrow").icon.as_deref(), Some("lucide:sun"));
         assert_eq!(forecast(&json!({}), "rain").big.as_deref(), Some("–%"));
+    }
+
+    #[test]
+    fn slideshow_goes_through_a_folder() {
+        let d = std::env::temp_dir().join(format!("s10-show-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for (n, c) in [("a.png", 10u8), ("b.png", 200)] {
+            image::RgbaImage::from_pixel(300, 200, image::Rgba([c, 0, 0, 255])).save(d.join(n)).unwrap();
+        }
+        std::fs::write(d.join("notes.txt"), "x").unwrap();
+        let a = crate::config::act("info.slideshow", json!({"path": d.to_string_lossy()}));
+        let p: Vec<_> = (0..3).map(|_| slideshow(&a).unwrap().pic.unwrap()).collect();
+        assert!(p[0] != p[1] && p[0] == p[2]);
+        std::fs::remove_dir_all(d).unwrap();
+        assert!(slideshow(&a).is_err());
+    }
+
+    #[test]
+    fn graphs_collect_values() {
+        graph("ram").unwrap();
+        let Some(Art::Graph(v)) = graph("ram").unwrap().art else { panic!() };
+        assert!(v.len() >= 2 && v.iter().all(|v| *v <= 100));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Decides what every tile shows and what every press does. Runs in one thread.
 
+use chrono::{Datelike, Timelike};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +17,7 @@ use crate::{
     actions,
     config::{Action, Config, Dial, Page, Tile},
     device::Out,
-    feeds,
+    feeds, meters,
     hub::{Msg, Shared, Status},
     platform as os,
     protocol::{self as proto, Input, KEYS, STRIP, TILES},
@@ -97,6 +98,8 @@ pub struct Engine {
     /// When live tiles ask again, by `feeds::key`.
     due: HashMap<String, Instant>,
     asking: Arc<Mutex<HashSet<String>>>,
+    /// Since when moving pictures run, and whether one is visible.
+    film: (Instant, bool),
 }
 
 /// Position of knob presses in the list of held controls, after the keys.
@@ -117,7 +120,7 @@ impl Engine {
             held: HashMap::new(), toggles: HashMap::new(), watches: HashMap::new(), order: HashMap::new(), counters: HashMap::new(),
             alerts: HashMap::new(), last_input: Instant::now(), cpu: os::cpu_times(), ticks: 0, auto_from: None,
             flash: HashMap::new(), modes: HashMap::new(), turned: [None; STRIP], turners: Default::default(),
-            due: HashMap::new(), asking: Default::default(),
+            due: HashMap::new(), asking: Default::default(), film: (Instant::now(), false),
         };
         e.page = e.first_page();
         e
@@ -128,6 +131,9 @@ impl Engine {
         loop {
             let now = Instant::now();
             let mut until = tick;
+            if self.film.1 {
+                until = until.min(now + Duration::from_millis(render::FRAME));
+            }
             for h in self.held.values().filter(|h| !h.fired) {
                 until = until.min(h.since + HOLD);
             }
@@ -705,6 +711,11 @@ impl Engine {
     // ------------------------------------------------------------ drawing
 
     fn live(&self, a: &Action, origin: &str, st: &Status) -> Live {
+        let l = self.value(a, origin, st);
+        Live { ring: l.bar.is_some() && a.str("look") == "ring", ..l }
+    }
+
+    fn value(&self, a: &Action, origin: &str, st: &Status) -> Live {
         let lit = |on: bool| Live { on, ..Default::default() };
         let level = |v: f32| Live { big: Some(format!("{}%", (v * 100.0).round())), bar: Some(v), ..Default::default() };
         let text = |s: String| Live { big: Some(s), ..Default::default() };
@@ -718,6 +729,37 @@ impl Engine {
             "info.mic" => Live { on: st.mic.muted, ..level(st.mic.volume) },
             "info.cpu" => level(st.cpu),
             "info.ram" => level(st.ram),
+            "info.app_volume" | "info.front_volume" | "info.mixer" | "vol.app" | "vol.front" | "vol.mixer" | "discord.output" => match meters::find(st, a) {
+                // The name helps where the icon is missing or several look the same.
+                Some(x) => Live {
+                    on: x.level.muted,
+                    logo: x.logo.clone(),
+                    loud: (a.kind.starts_with("info.") && a.p.get("meter") != Some(&json!(false))).then_some(x.loud),
+                    big: Some(match a.kind == "info.mixer" || x.logo.is_none() && a.kind != "info.app_volume" {
+                        true => format!("{}\n{}%", x.title(), (x.level.volume * 100.0).round()),
+                        false => format!("{}%", (x.level.volume * 100.0).round()),
+                    }),
+                    ..level(x.level.volume)
+                },
+                None if a.kind.starts_with("info.") && (a.kind != "info.app_volume" || !a.str("app").trim().is_empty()) => text("–".into()),
+                None => Live::default(),
+            },
+            "info.loud" => {
+                let (n, muted) = if a.str("what") == "mic" { (st.loud_mic, st.mic.muted) } else { (st.loud_out, st.out.muted) };
+                // Muted shows the crossed out symbol instead of an empty meter.
+                Live { on: muted, art: (!muted).then_some(render::Art::Level(n)), ..Default::default() }
+            }
+            "info.moon" => {
+                // Days since a known new moon, in rounds of 29.53 days.
+                let days = (now.timestamp() - 947_182_440) as f64 / 86_400.0;
+                let phase = (days / 29.530_588_853).rem_euclid(1.0);
+                Live { art: Some(render::Art::Moon((phase * 60.0).round() as f32 / 60.0)), ..Default::default() }
+            }
+            "info.clock" if a.str("look") == "hands" => {
+                let t = now.naive_local() + chrono::TimeDelta::minutes((a.num("offset", 0.0).clamp(-26.0, 26.0) * 60.0) as i64);
+                let art = render::Art::Hands(t.hour() % 12, t.minute(), a.bool("seconds").then(|| t.second()));
+                Live { art: Some(art), ..Default::default() }
+            }
             "info.clock" => {
                 let f = match (a.bool("h12"), a.bool("seconds")) {
                     (false, false) => "%H:%M",
@@ -729,7 +771,19 @@ impl Engine {
                 let there = now.naive_local() + chrono::TimeDelta::minutes((a.num("offset", 0.0).clamp(-26.0, 26.0) * 60.0) as i64);
                 text(there.format(f).to_string())
             }
-            "info.date" => Live { big: Some(now.format("%a\n%d.%m.").to_string()), ..Default::default() },
+            "info.date" => match a.str("show") {
+                "weekday" => text(now.format("%A").to_string()),
+                "day" => text(now.format("%-d").to_string()),
+                "week" => text(now.format("Week\n%-V").to_string()),
+                "month" => text(now.format("%b\n%Y").to_string()),
+                "year" => {
+                    let days = if chrono::NaiveDate::from_ymd_opt(now.year(), 2, 29).is_some() { 366.0 } else { 365.0 };
+                    let gone = (now.ordinal0() as f32 + now.hour() as f32 / 24.0) / days;
+                    // Rounded down: 100% only when the year is over.
+                    Live { bar: Some(gone), ..text(format!("{}%", (gone * 100.0).floor())) }
+                }
+                _ => text(now.format("%a\n%d.%m.").to_string()),
+            },
             "info.timer" => {
                 let (w, all) = (self.watches.get(origin), timer_length(a));
                 let e = w.map_or(Duration::ZERO, Watch::elapsed);
@@ -777,7 +831,7 @@ impl Engine {
                 t => t.into(),
             }),
             "info.until" => until(a.str("date"), now.naive_local()),
-            "info.dice" => ask().unwrap_or_default(),
+            "info.dice" | "info.locks" | "info.cover" | "info.slideshow" => ask().unwrap_or_default(),
             "macro.run" | "key.repeat" | "key.latch" | "mouse.latch" | "game.key" | "game.own" => lit(st.active.contains(origin)),
             k if k.starts_with("ha.") => ask().unwrap_or_default(),
             _ if feeds::every(a).is_some() => ask().unwrap_or_else(|| text("…".into())),
@@ -789,10 +843,32 @@ impl Engine {
     fn ask(&mut self) {
         let hidden = !self.connected || matches!(self.overlay, Some(Overlay::Sleep));
         if hidden && !self.hub.gui.load(Ordering::Relaxed) {
+            self.hub.meters.want(Default::default());
             return;
         }
         let now = Instant::now();
         let page = self.page();
+        let mut want = meters::Want::default();
+        page.keys.iter().chain(&page.strip).flatten().for_each(|t| want.add(&t.press, true));
+        for d in &page.dials {
+            // Turning shows the new level at once, so it has to be known before.
+            want.add(&d.right, false);
+            d.more.iter().for_each(|t| want.add(&t.right, false));
+        }
+        let covered = self.overlay.is_some_and(|o| self.screen(o).0 != "none");
+        let gui = self.hub.gui.load(Ordering::Relaxed);
+        self.hub.meters.want(if covered && !gui { Default::default() } else { want });
+        for t in page.keys.iter().chain(&page.strip).flatten() {
+            for name in [&t.icon, &t.icon_on] {
+                if name.ends_with(".gif") && self.hub.renderer.new_film(name) {
+                    let (hub, name) = (self.hub.clone(), name.clone());
+                    std::thread::spawn(move || {
+                        hub.renderer.load_film(&name);
+                        hub.send(Msg::Refresh);
+                    });
+                }
+            }
+        }
         let wanted: Vec<(String, Action, u64)> = page.keys.iter().chain(&page.strip).flatten()
             .filter_map(|t| Some((feeds::key(&t.press), t.press.clone(), feeds::every(&t.press)?)))
             .filter(|(k, ..)| self.due.get(k).is_none_or(|d| *d <= now)).collect();
@@ -835,14 +911,14 @@ impl Engine {
     /// What the strip shows while the knob below it is turned.
     fn knob(&self, i: usize, name: &str, a: &Action, st: &Status) -> (Tile, Live) {
         let shown = match a.kind.as_str() {
-            k if k.starts_with("vol.") && k != "vol.app" && k != "vol.front" => "info.volume",
+            k if k.starts_with("vol.") && !["vol.app", "vol.front", "vol.mixer"].contains(&k) => "info.volume",
             k if k.starts_with("mic.") => "info.mic",
             k => k,
         };
         let live = if a.kind == "deck.brightness" {
             let v = self.brightness as f32 / 100.0;
             Live { big: Some(format!("{}%", self.brightness)), bar: Some(v), ..Default::default() }
-        } else if shown.starts_with("info.") {
+        } else if shown.starts_with("info.") || ["vol.app", "vol.front", "vol.mixer", "discord.output"].contains(&shown) {
             self.live(&Action { kind: shown.into(), p: a.p.clone() }, &self.origin("d", i), st)
         } else {
             Live::default()
@@ -851,7 +927,11 @@ impl Engine {
             Some((_, label)) => label.to_string(),
             None => render::KINDS.get(&a.kind).map(|k| k.name.clone()).unwrap_or_default(),
         };
-        let title = if name.is_empty() { auto() } else { name.into() };
+        let title = match a.kind.as_str() {
+            "vol.mixer" if live.big.is_some() => String::new(), // the program's name is already there
+            _ if name.is_empty() => auto(),
+            _ => name.into(),
+        };
         (Tile { title, press: a.clone(), title_size: 15, ..Default::default() }, live)
     }
 
@@ -867,7 +947,13 @@ impl Engine {
             return (Some(tile), page.wallpaper.clone(), live);
         }
         let (tile, slot, n) = if i < KEYS { (&page.keys[i], "k", i) } else { (&page.strip[i - KEYS], "s", i - KEYS) };
-        let live = tile.as_ref().map(|t| self.live(&t.press, &self.origin(slot, n), st)).unwrap_or_default();
+        let mut live = tile.as_ref().map(|t| self.live(&t.press, &self.origin(slot, n), st)).unwrap_or_default();
+        if let Some(t) = tile {
+            let icon = if live.on && !t.icon_on.is_empty() { &t.icon_on } else { &t.icon };
+            if icon.ends_with(".gif") {
+                live.frame = self.hub.renderer.frame(icon, self.film.0.elapsed().as_millis() as u64);
+            }
+        }
         (tile.clone(), page.wallpaper.clone(), live)
     }
 
@@ -901,12 +987,14 @@ impl Engine {
         // "none" keeps showing the normal keys, e.g. locked without a lock picture.
         let covered = mode.as_deref().is_some_and(|m| m != "none");
         let deck = self.connected && !self.detached && !seamless && mode.as_deref() != Some("off");
+        self.film.1 = false;
         if !deck && !gui {
             return;
         }
         let st = self.hub.status.lock().unwrap().clone();
         for i in 0..TILES {
             let normal = self.compose(i, &st);
+            self.film.1 |= normal.2.frame.is_some() && (gui || !covered);
             let shown = if covered { self.compose_overlay(i, self.overlay.unwrap()) } else { normal.clone() };
             let hash = |x: &(Option<Tile>, String, Live)| {
                 let mut h = DefaultHasher::new();
@@ -1043,7 +1131,7 @@ mod tests {
         let hub = Arc::new(Hub {
             cfg: RwLock::new(cfg), secrets: Default::default(), renderer: Renderer::new(store.clone()), store,
             status: Default::default(), device: Default::default(), device_error: Default::default(),
-            gui: AtomicBool::new(true), tx, deck: deck_tx, obs: otx, sound: channel().0,
+            gui: AtomicBool::new(true), tx, deck: deck_tx, obs: otx, sound: channel().0, meters: Default::default(),
             emit: Box::new(move |n, v| ev.lock().unwrap().push((n.into(), v))),
         });
         let e = Engine::new(hub.clone());

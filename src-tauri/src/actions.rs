@@ -82,8 +82,25 @@ fn channel(a: &Action) -> Res {
 
 /// Discord goes by several names in the list of programs that play sound.
 fn discord_volume(c: Change) -> Res {
-    let hits = ["discord", "discordcanary", "discordptb", "vesktop", "webrtc voiceengine"].map(|n| os::change_app(n, c));
+    let hits = crate::meters::DISCORD.map(|n| os::change_app(n, c));
     if hits.iter().any(|h| h.is_ok()) { Ok(()) } else { Err("Discord is not playing any sound right now".into()) }
+}
+
+fn app_volume(hub: &Shared, app: &str, c: Change) -> Res {
+    let r = if crate::meters::plain(app) == "discord" { discord_volume(c) } else { os::change_app(app, c) };
+    hub.meters.poke();
+    r
+}
+
+/// The program at a place of the mixer.
+fn mixer_app(hub: &Shared, a: &Action) -> Res<String> {
+    let st = hub.status.lock().unwrap();
+    let app = crate::meters::find(&st, a).ok_or("No program plays sound at this place of the mixer")?;
+    Ok(app.names[0].clone())
+}
+
+fn front() -> Res<String> {
+    os::active_app().ok_or("This desktop doesn't tell which program is in front".into())
 }
 
 fn obs(hub: &Shared, c: O) -> Res {
@@ -291,11 +308,13 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "vol.up" => os::change_level(false, Change::Add(step)),
         "vol.down" => os::change_level(false, Change::Add(-step)),
         "vol.set" => os::change_level(false, level),
-        "vol.app" => os::change_app(need(a, "app", "an app")?, change(a)),
-        "vol.front" => {
-            let app = os::active_app().ok_or("This desktop doesn't tell which program is in front")?;
-            os::change_app(&app, change(a))
-        }
+        "vol.app" => app_volume(hub, need(a, "app", "an app")?, change(a)),
+        "vol.front" => app_volume(hub, &front()?, change(a)),
+        "vol.mixer" => app_volume(hub, &mixer_app(hub, a)?, change(a)),
+        "info.app_volume" => app_volume(hub, need(a, "app", "an app")?, Change::Mute(None)),
+        "info.front_volume" => app_volume(hub, &front()?, Change::Mute(None)),
+        "info.mixer" => app_volume(hub, &mixer_app(hub, a)?, Change::Mute(None)),
+        "info.loud" => os::change_level(a.str("what") == "mic", Change::Mute(None)),
         "audio.output" => os::set_audio_device(false, need(a, "device", "a device")?),
         "audio.output_next" => next_device(false),
 
@@ -307,7 +326,7 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "audio.input" => os::set_audio_device(true, need(a, "device", "a device")?),
         "audio.input_next" => next_device(true),
 
-        "discord.output" => discord_volume(change(a)),
+        "discord.output" => app_volume(hub, "discord", change(a)),
         "discord.join" | "discord.text" => channel(a),
         "discord.mute" | "discord.deafen" | "discord.mode" | "discord.streamer" | "discord.overlay" | "discord.leave" => {
             os::tap_for(keys(a), GAME_TAP)
@@ -329,9 +348,14 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "obs.studio" => obs(hub, O::ToggleStudio),
         "obs.transition" => obs(hub, O::Request("TriggerStudioModeTransition", json!({}))),
 
-        "info.cpu" | "info.ram" | "info.gpu" | "info.net" | "info.disk" => os::system("taskmgr"),
-        "info.playing" => os::tap("MediaPlayPause"),
-        "info.weather" | "info.http" | "info.command" | "info.ping" => {
+        "info.cpu" | "info.ram" | "info.graph" | "info.gpu" | "info.net" | "info.disk" => os::system("taskmgr"),
+        "info.playing" | "info.progress" | "info.cover" => os::tap("MediaPlayPause"),
+        "info.locks" => os::tap(match a.str("which") {
+            "num" => "NumLock",
+            "scroll" => "ScrollLock",
+            _ => "CapsLock",
+        }),
+        "info.weather" | "info.http" | "info.command" | "info.ping" | "info.slideshow" => {
             hub.send(Msg::Stale("info."));
             Ok(())
         }
@@ -406,7 +430,7 @@ fn date(format: &str) -> String {
 }
 
 /// The clock is random enough for a key press.
-fn random() -> usize {
+pub fn random() -> usize {
     std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.subsec_nanos() as usize / 1000)
 }
 
