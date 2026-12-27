@@ -1496,7 +1496,8 @@ mod tests {
     #[test]
     fn videos_run_at_the_chosen_speed_and_pause() {
         let r = rig("video", |c, s| {
-            c.settings.video_fps = 5;
+            // Not 5: the video repeats after 400 ms, so every 200 ms would always hit the same two pictures.
+            c.settings.video_fps = 4;
             c.profiles[0].pages[0].wallpaper = crate::film::tests::sample(s);
             c.profiles[0].pages[0].keys[0] = key("deck.video", json!({"mode": "toggle"}));
         });
@@ -1504,11 +1505,11 @@ mod tests {
         let seen = std::cell::RefCell::new(HashSet::new());
         r.until("all pictures", |r| {
             seen.borrow_mut().insert(r.tile(7));
-            seen.borrow().len() >= 3
+            seen.borrow().iter().filter(|p| !p.is_empty()).count() >= 3
         });
         let shown = || r.events.lock().unwrap().iter().filter(|e| e.0 == "video_fps").filter_map(|e| e.1.as_u64()).collect::<Vec<_>>();
         std::thread::sleep(Duration::from_secs(3));
-        assert!(shown()[1..].iter().all(|n| (3..=6).contains(n)), "{:?}", shown());
+        assert!(shown()[1..].iter().all(|n| (2..=5).contains(n)), "{:?}", shown());
         r.tap(0);
         std::thread::sleep(Duration::from_millis(300));
         let (a, n) = (r.tile(7), shown().len());
