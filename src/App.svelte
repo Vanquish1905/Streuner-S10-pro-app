@@ -6,6 +6,7 @@
   import Inspector from './ui/Inspector.svelte';
   import Library from './ui/Library.svelte';
   import Backgrounds from './ui/Backgrounds.svelte';
+  import Soundboard from './ui/Soundboard.svelte';
   import Settings from './ui/Settings.svelte';
   import Templates from './ui/Templates.svelte';
 
@@ -65,13 +66,14 @@
     const path = await open({ filters: [{ name: 'S10 profile', extensions: ['s10profile'] }] });
     const r = path && (await call('import_profile', { path }));
     if (!r) return;
+    S.cfg.sounds.push(...r.sounds);
     S.cfg.profiles.push(r.profile);
     goto(r.profile.id, r.profile.pages[0].id);
     if (r.risky) toast('This profile can start programs or type text. Check its keys before you use them.');
     menu = '';
   }
   function keys(e: KeyboardEvent) {
-    if ((e.target as HTMLElement).matches('input, textarea, select') || document.querySelector('.modal') || !S.ready) return;
+    if ((e.target as HTMLElement).matches('input, textarea, select') || document.querySelector('.modal') || S.board || !S.ready) return;
     const k = e.key.toLowerCase();
     if (e.ctrlKey && k === 'c') copy();
     else if (e.ctrlKey && k === 'v') paste();
@@ -116,10 +118,11 @@
       <button class="icon ghost" title="Redo (Ctrl+Y)" aria-label="Redo" disabled={!hist.redo} onclick={() => travel(false)}><Icon name="redo-2" size={16} /></button>
       <span class="grow"></span>
       {#if S.update}<button class="main" onclick={() => (S.settings = 'update')}><Icon name="download" size={16} /> Update to {S.update.version}</button>{/if}
+      <button class:lit={S.board} aria-pressed={S.board} onclick={() => (S.board = !S.board)}><Icon name="megaphone" size={16} /> Soundboard</button>
       <button class="ghost state" class:good={!!S.device} onclick={() => (S.settings = 'test')}><i></i>{S.device?.name ?? 'No deck connected'}</button>
       <button onclick={() => (S.settings = 'general')}><Icon name="settings" size={16} /> Settings</button>
     </header>
-    <main>
+    {#if S.board}<main><Soundboard /></main>{:else}<main>
       <Library />
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="stage" onclick={(e) => { if (e.target === e.currentTarget) { S.sel = null; menu = ''; } }}>
@@ -146,12 +149,12 @@
         <p class="dim small">Drag to swap keys or drop pictures on them. Double-click to try a key, scroll on a knob.</p>
       </div>
       <Inspector />
-    </main>
+    </main>{/if}
   </div>
   {#if S.settings}<Settings />{/if}
   {#if S.templates}<Templates />{/if}
   {#if S.making}
-    <div class="making"><div role="dialog" aria-label="Reading the video">
+    <div class="making"><div role="dialog" aria-label={S.making.title ?? 'Reading the video'}>
       {#if S.making.video}<span class="film" {@attach (n: HTMLElement) => { const v = S.making?.video; if (v) n.replaceChildren(v); }}></span>{/if}
       <b>{S.making.title ?? 'Reading your video…'}</b>
       <progress max={S.making.all || 60} value={S.making.at || undefined}></progress>
@@ -163,6 +166,7 @@
 {/if}
 
 <style>
+  .lit { border-color: var(--blue); }
   .load { height: 100%; display: grid; place-items: center; }
   .app { height: 100%; display: flex; flex-direction: column; }
   header { display: flex; align-items: center; gap: 8px; padding: 9px 12px; background: var(--side); border-bottom: 1px solid var(--line); }

@@ -8,6 +8,7 @@
   import Icon from './Icon.svelte';
   import Macro from './Macro.svelte';
   import OwnKey from './OwnKey.svelte';
+  import SoundField from './SoundField.svelte';
   import Point from './Point.svelte';
   import Self from './ActionEditor.svelte';
 
@@ -45,8 +46,7 @@
   });
 
   async function browse(f: FieldDef) {
-    const filters = f.type === 'sound' ? [{ name: 'Sounds', extensions: ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac'] }] : undefined;
-    const r = await open({ directory: f.type === 'folder', filters });
+    const r = await open({ directory: f.type === 'folder' });
     if (r) set(f.k, r);
   }
   async function site() {
@@ -108,7 +108,8 @@
         </div>
       {:else if f.type === 'app'}
         <AppPicker value={val(f)} onpick={(a) => { const old = String(p.app_name ?? ''); onset({ ...action, p: { ...p, app: a.id, app_name: a.name } }); if (tile) applyApp(tile, a, old); }} />
-      {:else if ['file', 'folder', 'sound'].includes(f.type)}
+      {:else if f.type === 'sound'}<SoundField value={val(f)} onset={(v) => set(f.k, v)} />
+      {:else if ['file', 'folder'].includes(f.type)}
         <div class="row"><input value={val(f)} oninput={(e) => set(f.k, e.currentTarget.value)} /><button onclick={() => browse(f)}>Browse</button></div>
       {:else if f.type === 'page' || f.type === 'folder_page'}
         <select value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)}>

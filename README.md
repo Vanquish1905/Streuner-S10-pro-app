@@ -9,7 +9,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 
 ## What it does
 
-- **183 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
+- **184 actions**: apps, websites, files, shortcuts, text, mouse, media, sound, microphone, Discord, OBS Studio, system, timers,
   web requests and multi-step actions
 - **Macros**: record keys with their timing, or build a list of keys, clicks, text and pauses. Run once, several times, while
   held, or until the next press
@@ -21,6 +21,8 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 - **Drawing and editing**: Photoshop, GIMP, Krita and Paint with brush size, opacity, zoom and undo on the knobs; video editors too
 - **Proton VPN**: connect, disconnect, and see whether you are protected. On Linux also by country, city or server
 - **Home Assistant**: lights, colors, scenes, sockets, blinds, heating, speakers and sensors, with their state on the key
+- **Soundboard**: 72 ready-made sounds and memes, your own files, and the sound of any link. Cut them, change their volume,
+  put them on keys, and let others hear them in Discord or games
 - **Volume mixer**: the volume of any app live on the screen, with its icon and a bar that moves with its sound. Finds the
   programs that play sound by itself; turn the knob below to change one, press to mute it
 - **Live display**: clock with digits or hands, date, weather, album cover, song progress, graphs, rings, moon, picture
@@ -120,6 +122,19 @@ background when turned while held down.
 On Windows this works with every video that Windows can play, and with all others if FFmpeg is installed. On Linux, install
 FFmpeg (`sudo apt install ffmpeg`); the .deb package suggests it by itself.
 
+## Soundboard
+
+Click **Soundboard** at the top. Click a sound to hear it, then click a key on the right to put it there, or make whole
+pages from a list. **Add files** takes sounds and videos; a pasted link adds only its sound (up to 10 minutes, starting at
+the link's time, such as `?t=90`). Your own sounds can be cut, renamed and made louder or quieter.
+
+**Let others hear** sends the sounds to a voice chat as well. On Linux, the app makes a microphone with your voice and the
+sounds. Windows needs a virtual cable for that, such as the free [VB-CABLE](https://vb-audio.com/Cable/).
+
+The ready-made sounds aren't taken from anywhere: [make.py](packaging/sounds/make.py) computes the effects, plays our own
+arrangements of melodies in the public domain, and lets a robot voice speak. You may use them in videos and streams.
+Sounds from links usually belong to someone, so check before you publish them.
+
 ## Proton VPN
 
 Install Proton VPN and sign in there once. S10 Studio never sees your password.
@@ -208,4 +223,4 @@ AKP05E firmware notes. [OpenDeck](https://github.com/nekename/OpenDeck) was an i
 Icons: [Lucide](https://lucide.dev) (ISC) and [Simple Icons](https://simpleicons.org) (CC0).
 Font: [Inter](https://rsms.me/inter/) (OFL). Logos belong to their owners. This project isn't affiliated with Streonor.
 
-Licence: [GPL-3.0](LICENSE)
+Licence: [GPL-3.0](LICENSE). The instruments in the ready-made sounds are from [FluidR3](packaging/sounds/FLUIDR3-LICENSE.txt) by Frank Wen (MIT).

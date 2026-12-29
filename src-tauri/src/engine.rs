@@ -504,7 +504,7 @@ impl Engine {
                 w.rang = true;
                 let path = t.press.str("sound").to_string();
                 if !path.is_empty() {
-                    let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into() });
+                    let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into(), test: false });
                 }
                 if t.press.kind == "game.cooldown" {
                     *w = Watch::default(); // ready again
@@ -528,7 +528,7 @@ impl Engine {
         }
         for (work, path) in rang {
             if !path.is_empty() {
-                let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into() });
+                let _ = self.hub.sound.send(crate::sound::Cmd::Play { path, volume: 1.0, again: "restart".into(), test: false });
             }
             self.hub.toast(if work { "The break is over" } else { "Time for a break" });
         }
@@ -935,6 +935,9 @@ impl Engine {
             }
             "deck.video" => lit(self.video.clock.since.is_none()),
             "sys.awake" => lit(st.awake),
+            "sound.play" => lit(st.sounds.contains(a.str("path"))),
+            "sound.random" | "sound.stop" => lit(!st.sounds.is_empty()),
+            "sound.volume" => level(st.board),
             "info.stopwatch" => {
                 let w = self.watches.get(origin);
                 Live {
@@ -1083,7 +1086,7 @@ impl Engine {
             let n = self.page().backgrounds().len();
             let i = self.chosen.get(&self.page).map_or(0, |i| i % n.max(1));
             Live { big: Some(format!("{} / {n}", (i + 1).min(n))), ..Default::default() }
-        } else if shown.starts_with("info.") || ["vol.app", "vol.front", "vol.mixer", "discord.output"].contains(&shown) {
+        } else if shown.starts_with("info.") || ["vol.app", "vol.front", "vol.mixer", "discord.output", "sound.volume"].contains(&shown) {
             self.live(&Action { kind: shown.into(), p: a.p.clone() }, &self.origin("d", i), st)
         } else {
             Live::default()

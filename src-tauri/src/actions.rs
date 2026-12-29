@@ -80,6 +80,11 @@ fn channel(a: &Action) -> Res {
     os::open(&format!("discord://-/channels/{path}"))
 }
 
+fn play(hub: &Shared, path: String, a: &Action, again: &str) -> Res {
+    let volume = a.num("volume", 100.0) as f32 / 100.0;
+    hub.sound.send(sound::Cmd::Play { path, volume, again: again.into(), test: false }).map_err(|e| e.to_string())
+}
+
 /// Discord goes by several names in the list of programs that play sound.
 fn discord_volume(c: Change) -> Res {
     let hits = crate::meters::DISCORD.map(|n| os::change_app(n, c));
@@ -292,32 +297,13 @@ pub fn run(hub: &Shared, a: &Action, origin: &str, depth: u8) -> Res {
         "media.next" => os::tap("MediaTrackNext"),
         "media.prev" => os::tap("MediaTrackPrevious"),
         "media.stop" => os::tap("MediaStop"),
-        "sound.play" => hub
-            .sound
-            .send(sound::Cmd::Play {
-                path: need(a, "path", "a sound file")?.into(),
-                volume: a.num("volume", 80.0) as f32 / 100.0,
-                again: a.str("restart").into(),
-            })
-            .map_err(|e| e.to_string()),
+        "sound.play" => play(hub, need(a, "path", "a sound")?.into(), a, a.str("restart")),
         "sound.random" => {
-            let dir = need(a, "path", "a folder with sounds")?;
-            let all: Vec<_> = std::fs::read_dir(dir).map_err(|_| "The folder with sounds was not found")?.flatten().map(|f| f.path())
-                .filter(|f| f.extension().is_some_and(|e| {
-                    ["mp3", "wav", "ogg", "flac", "m4a", "aac"].contains(&e.to_string_lossy().to_lowercase().as_str())
-                })).collect();
-            if all.is_empty() {
-                return Err("There are no sounds in this folder".into());
-            }
-            hub.sound
-                .send(sound::Cmd::Play {
-                    path: all[random() % all.len()].to_string_lossy().into(),
-                    volume: a.num("volume", 80.0) as f32 / 100.0,
-                    again: "restart".into(),
-                })
-                .map_err(|e| e.to_string())
+            let all = sound::choice(hub, a.str("from"), a.str("path"))?;
+            play(hub, all[random() % all.len()].clone(), a, "restart")
         }
-        "sound.stop" => hub.sound.send(sound::Cmd::Stop).map_err(|e| e.to_string()),
+        "sound.stop" => hub.sound.send(sound::Cmd::Stop(None)).map_err(|e| e.to_string()),
+        "sound.volume" => hub.sound.send(sound::Cmd::Volume(change(a))).map_err(|e| e.to_string()),
 
         "vol.mute" => os::change_level(false, Change::Mute(switch(a))),
         "info.volume" => os::change_level(false, Change::Mute(None)),

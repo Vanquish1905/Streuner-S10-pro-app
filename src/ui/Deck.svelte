@@ -22,7 +22,7 @@
         setTile(s, t);
         S.sel = s;
       }
-    } else if (S.drag?.kind) place(S.drag.kind, s);
+    } else if (S.drag?.kind) place(S.drag.kind, s, S.drag.p);
     else if (S.drag?.from && !isSame(S.drag.from, s)) move(S.drag.from, s);
     S.drag = null;
   }

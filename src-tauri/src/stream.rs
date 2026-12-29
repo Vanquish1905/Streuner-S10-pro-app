@@ -26,7 +26,7 @@ pub fn is_stream(name: &str) -> bool {
 /// Whether the address is a video itself and not a page with one.
 pub fn direct(url: &str) -> bool {
     let path = url.split(['?', '#']).next().unwrap_or("").to_lowercase();
-    ["mp4", "m4v", "webm", "mkv", "mov", "m3u8", "mpd", "ts"].iter().any(|e| path.ends_with(&format!(".{e}")))
+    ["mp4", "m4v", "webm", "mkv", "mov", "m3u8", "mpd", "ts", "mp3", "m4a", "ogg", "oga", "opus", "wav", "flac", "aac"].iter().any(|e| path.ends_with(&format!(".{e}")))
 }
 
 #[derive(Default)]
@@ -135,23 +135,27 @@ impl Player {
     }
 }
 
-struct Media {
-    url: String,
-    headers: String,
-    length: Option<Duration>,
+pub struct Media {
+    pub url: String,
+    pub headers: String,
+    pub length: Option<Duration>,
+    pub title: String,
     since: Instant,
 }
 
-/// The video of a page.
-fn find(url: &str) -> Res<Media> {
+/// The video of a page, or only its `sound`.
+pub fn find(url: &str, sound: bool) -> Res<Media> {
     if direct(url) {
-        return Ok(Media { url: url.into(), headers: String::new(), length: length(url, "")?, since: Instant::now() });
+        return Ok(Media { url: url.into(), headers: String::new(), length: length(url, "")?, title: String::new(), since: Instant::now() });
     }
+    // Only what FFmpeg can open by itself, and not bigger than the deck needs.
+    let (kind, order) = match sound {
+        true => ("ba[protocol^=http][protocol!*=dash]/b[protocol^=http][protocol!*=dash]/ba[protocol^=m3u8]/b[protocol^=m3u8]/ba/b", "+res:360"),
+        false => ("bv*[protocol^=http][protocol!*=dash]/b[protocol^=http][protocol!*=dash]/bv*[protocol^=m3u8]/b[protocol^=m3u8]/bv*/b", "res:480,vcodec:h264"),
+    };
     let o = tools::command("yt-dlp")
         .args(["--ignore-config", "--no-warnings", "--no-playlist", "-I", "1", "--socket-timeout", "15", "--no-cache-dir"])
-        // Only what FFmpeg can open by itself, and not bigger than the deck needs.
-        .args(["-f", "bv*[protocol^=http][protocol!*=dash]/b[protocol^=http][protocol!*=dash]/bv*[protocol^=m3u8]/b[protocol^=m3u8]/bv*/b"])
-        .args(["-S", "res:480,vcodec:h264", "--print", "%(.{url,http_headers,cookies,duration,is_live})j", "--", url])
+        .args(["-f", kind, "-S", order, "--print", "%(.{title,url,http_headers,cookies,duration,is_live})j", "--", url])
         .stdin(Stdio::null()).output().map_err(|_| "yt-dlp is missing. Choose the link again to download it.")?;
     let line = String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").to_string();
     let v: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
@@ -164,7 +168,7 @@ fn find(url: &str) -> Res<Media> {
         Some(d) => Some(Duration::from_secs_f64(d)),
         None => length(video, &headers)?,
     };
-    Ok(Media { url: video.into(), headers, length, since: Instant::now() })
+    Ok(Media { url: video.into(), headers, length, title: v["title"].as_str().unwrap_or("").trim_end_matches(" (1)").into(), since: Instant::now() })
 }
 
 /// How long a video is, if it has an end.
@@ -208,7 +212,7 @@ fn headers(v: &serde_json::Value) -> String {
     out
 }
 
-fn input(url: &str, headers: &str) -> std::process::Command {
+pub fn input(url: &str, headers: &str) -> std::process::Command {
     let mut c = tools::command("ffmpeg");
     // A list of parts from a website must not be able to open files on this PC.
     c.args(["-nostdin", "-protocol_whitelist", "http,https,tls,tcp,crypto,data,httpproxy", "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
@@ -238,7 +242,7 @@ fn work(hub: &Shared, url: &str, fps: u32, mut from: Duration, info: &Common) {
         // Addresses of videos stop working after a while.
         if media.as_ref().is_none_or(|m| m.since.elapsed() > Duration::from_secs(3 * 3600)) {
             tell("Loading the video…");
-            let r = find(url).or_else(|e| if !direct(url) && tools::renew() { find(url) } else { Err(e) });
+            let r = find(url, false).or_else(|e| if !direct(url) && tools::renew() { find(url, false) } else { Err(e) });
             if info.lock().unwrap().stop {
                 return;
             }

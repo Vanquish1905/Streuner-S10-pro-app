@@ -32,6 +32,9 @@ pub struct Status {
     pub cpu: f32,
     pub ram: f32,
     pub obs: obs::State,
+    /// Sounds of the soundboard that play, and its volume.
+    pub sounds: BTreeSet<String>,
+    pub board: f32,
     /// The PC is kept from falling asleep.
     pub awake: bool,
     /// Answers for live tiles, by `feeds::key`.

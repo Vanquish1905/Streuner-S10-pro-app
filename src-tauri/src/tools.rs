@@ -22,7 +22,7 @@ pub struct Tool {
     pub mb: u32,
 }
 
-const FFMPEG: Tool = Tool { name: "ffmpeg", mb: if cfg!(windows) { 37 } else { 64 } };
+pub const FFMPEG: Tool = Tool { name: "ffmpeg", mb: if cfg!(windows) { 37 } else { 64 } };
 const FINDER: Tool = Tool { name: "yt-dlp", mb: if cfg!(windows) { 18 } else { 40 } };
 const DENO: Tool = Tool { name: "deno", mb: 41 };
 

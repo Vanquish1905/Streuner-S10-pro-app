@@ -1,5 +1,6 @@
 <script lang="ts">
   import { S, page, place, type Sel } from '../state.svelte';
+  import { entries, isFav, put, symbol, type Entry } from '../sounds';
   import Icon from './Icon.svelte';
   let q = $state('');
   let open = $state<Record<string, boolean>>({ Open: true });
@@ -7,13 +8,25 @@
     .map((c) => ({ ...c, actions: c.actions.filter((a) => !a.step_only && (!a.os || S.linux) && (c.name + ' ' + a.name + ' ' + (a.desc ?? '')).toLowerCase().includes(q.toLowerCase().trim())) }))
     .filter((c) => c.actions.length));
 
+  // Favourites and own sounds are right here; a search finds the others too.
+  const sounds = $derived(entries().filter((e) => (q.trim() ? e.name.toLowerCase().includes(q.toLowerCase().trim()) : isFav(e.file) || e.mine)).slice(0, 40));
+  const free = (): Sel | null => { const i = page().keys.findIndex((k) => !k); return S.sel ?? (i >= 0 ? { type: 'key', i } : null); };
+  const useSound = (e: Entry) => { const s = free(); if (s) put(e, s); };
+
   /** A click uses the selected control, or the first free key. */
   function use(kind: string) {
-    const free = page().keys.findIndex((k) => !k);
-    const s: Sel | null = S.sel ?? (free >= 0 ? { type: 'key', i: free } : null);
+    const s = free();
     if (s) place(kind, s);
   }
 </script>
+
+{#snippet own()}
+  {#each sounds as e (e.file)}
+    <button class="act ghost" title="Sound: {e.name}" draggable="true" onclick={() => useSound(e)}
+      ondragstart={(d) => { S.drag = { kind: 'sound.play', p: { path: e.file } }; d.dataTransfer!.setData('text/plain', ''); d.dataTransfer!.effectAllowed = 'copyMove'; }}
+      ondragend={() => (S.drag = null)}><span class="chip"><Icon name={symbol(e)} size={16} /></span><span class="cut">{e.name}</span></button>
+  {/each}
+{/snippet}
 
 <aside>
   <div class="top"><input type="search" placeholder="Search actions" bind:value={q} /></div>
@@ -30,7 +43,10 @@
             ondragend={() => (S.drag = null)}><span class="chip"><Icon name={a.icon} size={16} /></span>{a.name}</button>
         {/each}
       {/if}
-    {:else}<p class="dim pad">Nothing matches "{q}".</p>{/each}
+      {#if shown && c.name === 'Soundboard'}{@render own()}
+        <button class="act ghost" onclick={() => (S.board = true)}><span class="chip"><Icon name="plus" size={16} /></span>All sounds…</button>{/if}
+    {:else}{#if sounds.length}{@render own()}{:else}<p class="dim pad">Nothing matches "{q}".</p>{/if}{/each}
+    {#if q.trim() && cats.length && !cats.some((c) => c.name === 'Soundboard')}{@render own()}{/if}
   </div>
   <p class="dim small tip">Drag an action onto a key, or click it to fill the selected one.</p>
 </aside>
@@ -43,5 +59,6 @@
   .act { width: 100%; justify-content: flex-start; text-align: left; padding: 4px 8px 4px 14px; cursor: grab; }
   .chip { width: 28px; height: 28px; border-radius: 7px; background: var(--card); display: grid; place-items: center; flex: none; }
   .tip { padding: 10px 14px; border-top: 1px solid var(--line); }
+  .cut { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pad { padding: 10px; }
 </style>

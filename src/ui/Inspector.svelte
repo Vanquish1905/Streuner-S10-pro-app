@@ -45,7 +45,7 @@
     if (which === 'press' && a.kind !== t.press.kind && t.icon_auto) Object.assign(t, { icon: '', icon_auto: false });
     const old = t[which];
     t[which] = a;
-    if (which === 'press' && t.press.kind.startsWith('pack.')) dress(t, old);
+    if (which === 'press' && (t.press.kind.startsWith('pack.') || t.press.kind === 'sound.play')) dress(t, old);
   }
   const preview = $derived(S.sel?.type === 'key' ? S.tiles[S.sel.i] : S.sel?.type === 'strip' ? S.tiles[10 + S.sel.i] : '');
 </script>

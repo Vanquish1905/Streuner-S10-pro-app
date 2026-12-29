@@ -14,7 +14,8 @@ export type Page = {
   id: string; name: string; parent: string | null; keys: (Tile | null)[]; strip: (Tile | null)[]; dials: Dial[]; wallpaper: string; wallpapers: string[];
 };
 export type Profile = { id: string; name: string; apps: string[]; pages: Page[] };
-export type Config = { settings: Record<string, any>; profiles: Profile[]; active_profile: string };
+export type Sound = { file: string; name: string; icon: string; volume: number; start: number; end: number; secs: number };
+export type Config = { settings: Record<string, any>; profiles: Profile[]; active_profile: string; sounds: Sound[]; sound_favs: string[] };
 export type FieldDef = {
   k: string; label: string; type: string; default?: any; options?: [string, string, string?][]; help?: string; min?: number; max?: number;
   /** Only shown while another field has this value, e.g. `mode=tap`. */
@@ -56,15 +57,20 @@ export const S = $state({
   settings: '' as string,
   /** The window with ready-made profiles is open. */
   templates: false,
+  /** The soundboard is open instead of the deck. */
+  board: false,
+  /** Ready-made sounds, and which sounds play right now. */
+  sounds: [] as { id: string; name: string; group: string; icon: string; secs: number }[],
+  playing: [] as string[],
   pressed: '' as string,
   inputs: [] as string[],
-  /** A video that is being read. */
   /** What the running website video says, e.g. that it is loading. */
   stream: '',
+  /** A video or sound that is being read. */
   making: null as null | { title?: string; at: number; all: number; video?: HTMLVideoElement; cancel?: () => void },
   /** Pictures a second the deck really shows, or -1. */
   videoFps: -1,
-  drag: null as null | { kind?: string; from?: Sel },
+  drag: null as null | { kind?: string; p?: Record<string, any>; from?: Sel },
 });
 
 class Icons { all = $state.raw<Record<string, [string, string]>>({}); }
@@ -108,7 +114,11 @@ export function newAction(kind: string): Action {
 }
 /** A chosen command of a program gives the key its symbol, unless the user set their own. New keys have no title. */
 export function dress(t: Tile, old?: Action) {
-  const find = (a?: Action) => (a?.kind.startsWith('pack.') ? kindOf(a)?.fields[0].options?.find((o) => o[0] === a.p?.cmd) : undefined);
+  const sound = (f?: string): [string, string, string?] | undefined => {
+    const [own, s] = [S.cfg.sounds.find((x) => x.file === f), S.sounds.find((x) => `s10:${x.id}` === f)];
+    return own ? [own.file, own.name, own.icon] : s && [s.id, s.name, s.icon];
+  };
+  const find = (a?: Action) => (a?.kind === 'sound.play' ? sound(a.p?.path) : a?.kind.startsWith('pack.') ? kindOf(a)?.fields[0].options?.find((o) => o[0] === a.p?.cmd) : undefined);
   const [was, is] = [find(old), find(t.press)];
   if (t.title && t.title === was?.[1]) t.title = is?.[1] ?? '';
   if (!t.icon || t.icon_auto) {
@@ -224,9 +234,10 @@ export function addTemplate(x: ProfilePreset) {
 }
 
 /** Puts an action from the library on a control. */
-export function place(kind: string, s: Sel) {
+export function place(kind: string, s: Sel, p?: Record<string, any>) {
   if (s.type === 'dial') {
     const d = dialFor(kind);
+    if (p) Object.assign(d.press, { p: { ...d.press.p, ...p } });
     // Every knob gets its own program.
     for (const x of [d.left, d.right, d.press]) if (x.kind === 'vol.mixer') x.p = { ...x.p, slot: s.i + 1 };
     if (d.name.startsWith('Mixer place')) d.name = `Mixer place ${s.i + 1}`;
@@ -234,6 +245,7 @@ export function place(kind: string, s: Sel) {
   } else {
     const old = tileAt(s);
     const t = newTile(kind);
+    if (p) t.press.p = { ...t.press.p, ...p };
     dress(t);
     if (kind === 'info.mixer' && s.type === 'strip') t.press.p = { ...t.press.p, slot: s.i + 1 };
     if (old) Object.assign(t, { bg: old.bg, title_color: old.title_color, title_size: old.title_size, title_pos: old.title_pos });
@@ -321,6 +333,8 @@ export async function boot() {
   const on = <T>(name: string, f: (v: T) => void) => listen<T>(name, (e) => f(e.payload));
   let quiet: ReturnType<typeof setTimeout>;
   on<number>('video_fps', (n) => { S.videoFps = n; clearTimeout(quiet); quiet = setTimeout(() => (S.videoFps = -1), 2500); });
+  on<string[]>('sounds', (l) => (S.playing = l));
+  on<number>('sound_volume', (v) => (S.cfg.settings.sound_volume = v));
   on<{ text: string }>('stream', (e) => (S.stream = e.text));
   on<[number, number]>('video_progress', ([at, all]) => { if (S.making) Object.assign(S.making, { at, all }); });
   await Promise.all([
@@ -349,6 +363,7 @@ export async function boot() {
   S.cfg = s.config;
   S.catalog = s.catalog;
   S.presets = s.presets;
+  S.sounds = s.sounds;
   S.profile = s.config.active_profile;
   S.page ||= profile().pages[0].id;
   Object.assign(S, {

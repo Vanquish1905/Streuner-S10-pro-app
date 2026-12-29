@@ -61,6 +61,7 @@ fn start(app: AppHandle, hub: Hubs, pending: State<Pending>) -> Value {
     json!({
         "config": *hub.cfg.read().unwrap(),
         "catalog": serde_json::from_str::<Value>(render::CATALOG).unwrap_or_default(),
+        "sounds": serde_json::from_str::<Value>(sound::LIST).unwrap_or_default(),
         "presets": serde_json::from_str::<Value>(render::PRESETS).unwrap_or_default(),
         "version": update::VERSION,
         "linux": cfg!(target_os = "linux"),
@@ -93,9 +94,13 @@ fn save_config(hub: Hubs, mut config: Config) -> Res {
     let mc = &config.settings.mc_profile;
     let renamed = *mc == cur.settings.mc_profile && !mc.is_empty() && mc::names(&config, mc) != mc::names(&cur, mc);
     hub.store.save(&config).map_err(|e| format!("Could not save: {e}"))?;
+    let sound = a.sound_volume != b.sound_volume || a.sound_out != b.sound_out;
     *cur = config;
     drop(cur);
     hub.send(Msg::Config);
+    if sound {
+        let _ = hub.sound.send(sound::Cmd::Config);
+    }
     if renamed {
         let _ = mc::update(&hub.cfg.read().unwrap().clone());
     }
@@ -251,6 +256,69 @@ fn get_stream_tools(hub: Hubs, url: String) -> Res<bool> {
     Ok(true)
 }
 
+/// Tries a sound out, only on this PC's speakers. Stops it if it plays.
+#[tauri::command]
+fn play_sound(hub: Hubs, file: String) {
+    let _ = hub.sound.send(sound::Cmd::Play { path: file, volume: 1.0, again: "stop".into(), test: true });
+}
+
+#[tauri::command]
+fn stop_sound(hub: Hubs, file: Option<String>) {
+    let _ = hub.sound.send(sound::Cmd::Stop(file));
+}
+
+#[tauri::command(async)]
+fn sound_shape(hub: Hubs, file: String) -> Res<(f32, Vec<f32>)> {
+    sound::shape(&hub.store, &file, 200)
+}
+
+#[tauri::command(async)]
+fn sound_devices() -> Vec<(String, String)> {
+    sound::devices()
+}
+
+/// Adds a file, given by its path or by what is in it. A number instead of a sound says how many MB of helper
+/// programs are needed first.
+#[tauri::command(async)]
+fn add_sound(hub: Hubs, name: String, data: Option<String>) -> Res<Value> {
+    film::STOP.store(false, Ordering::Relaxed);
+    let path = PathBuf::from(&name);
+    let mut temp = None;
+    let path = match data {
+        None => path,
+        Some(d) => {
+            let ext: String = path.extension().unwrap_or_default().to_string_lossy().chars().filter(char::is_ascii_alphanumeric).take(5).collect();
+            let p = hub.store.dir.join("assets").join(format!("drop-{}.{ext}", std::process::id()));
+            std::fs::write(&p, B64.decode(d.split(',').next_back().unwrap_or("")).map_err(text)?).map_err(text)?;
+            temp = Some(p.clone());
+            p
+        }
+    };
+    let r = if sound::needs_ffmpeg(&path) && !tools::has("ffmpeg") {
+        Ok(json!(tools::FFMPEG.mb))
+    } else {
+        let stem = PathBuf::from(&name).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        sound::from_file(&hub.store, &path, &stem, |at, all| hub.event("video_progress", json!([at, all]))).map(|s| json!(s))
+    };
+    if let Some(p) = temp {
+        let _ = std::fs::remove_file(p);
+    }
+    r
+}
+
+/// Adds the sound of a link. Ask `check_stream` first.
+#[tauri::command(async)]
+fn link_sound(hub: Hubs, url: String) -> Res<Option<config::Sound>> {
+    film::STOP.store(false, Ordering::Relaxed);
+    sound::from_link(&hub.store, &web::normalize(&url)?, |at, all| hub.event("video_progress", json!([at, all])))
+}
+
+#[tauri::command(async)]
+fn sound_tools(hub: Hubs) -> Res<bool> {
+    tools::install(&[tools::FFMPEG], |at, all| hub.event("video_progress", json!([at, all])))?;
+    Ok(true)
+}
+
 #[tauri::command(async)]
 fn import_video(hub: Hubs, path: String) -> Res<Option<String>> {
     film::STOP.store(false, Ordering::Relaxed);
@@ -400,7 +468,8 @@ fn export_profile(hub: Hubs, id: String, path: String) -> Res<u32> {
             assets.insert(name, B64.encode(data));
         }
     }
-    let out = json!({"s10_studio_profile": 1, "profile": p, "assets": assets});
+    let sounds: Vec<_> = c.sounds.iter().filter(|s| assets.contains_key(s.file.trim_start_matches("file:"))).collect();
+    let out = json!({"s10_studio_profile": 1, "profile": p, "assets": assets, "sounds": sounds});
     std::fs::write(path, out.to_string()).map_err(text)?;
     Ok(left_out.len() as u32)
 }
@@ -413,6 +482,7 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
         return Err("This is not a profile file".into());
     }
     let mut body = v["profile"].to_string();
+    let mut files = BTreeMap::new();
     for (name, data) in v["assets"].as_object().into_iter().flatten() {
         let bytes = B64.decode(data.as_str().unwrap_or("")).map_err(text)?;
         let new = if film::is_film(name) {
@@ -420,10 +490,16 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
                 return Err("This profile file is damaged".into());
             }
             format!("file:{}", hub.store.add_asset(&bytes, "film").map_err(text)?)
+        } else if let Some(ext) = sound::FILES.iter().find(|e| name.ends_with(&format!(".{e}"))) {
+            if !sound::check(&bytes) {
+                return Err("This profile file is damaged".into());
+            }
+            format!("file:{}", hub.store.add_asset(&bytes, ext).map_err(text)?)
         } else {
             add_picture(&hub, &bytes, if name.ends_with(".svg") { "svg" } else { "png" })?
         };
         body = body.replace(&format!("file:{name}"), &new);
+        files.insert(format!("file:{name}"), new);
     }
     let mut body: Value = serde_json::from_str(&body).map_err(|_| "This profile file is damaged")?;
     config::modernize(&mut body);
@@ -431,7 +507,13 @@ fn import_profile(hub: Hubs, path: String) -> Res<Value> {
     p.id = format!("p{}", std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis()));
     let probe = Config { profiles: vec![p.clone()], ..Default::default() };
     let risky = ["cmd.run", "file.open", "app.open", "http.request", "key.text", "text.line", "game.chat", "macro.run", "info.command", "clip.fthr", "ha."].iter().any(|k| probe.uses(k));
-    Ok(json!({"profile": p, "risky": risky}))
+    // Names, volumes and cuts of its sounds.
+    let sounds: Vec<config::Sound> = v["sounds"].as_array().into_iter().flatten().filter_map(|s| {
+        let mut s: config::Sound = serde_json::from_value(s.clone()).ok()?;
+        s.file = files.get(&s.file)?.clone();
+        (!hub.cfg.read().unwrap().sounds.iter().any(|x| x.file == s.file)).then_some(s)
+    }).collect();
+    Ok(json!({"profile": p, "risky": risky, "sounds": sounds}))
 }
 
 #[tauri::command(async)]
@@ -491,6 +573,9 @@ fn goodbye(hub: &Shared) {
     let (tx, rx) = channel();
     hub.send(Msg::Quit(tx));
     let _ = rx.recv_timeout(Duration::from_secs(2));
+    let (tx, rx) = channel();
+    let _ = hub.sound.send(sound::Cmd::Quit(tx));
+    let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
 fn quit(app: &AppHandle) {
@@ -537,7 +622,7 @@ fn start_threads(app: &AppHandle, dir: PathBuf) -> std::io::Result<Shared> {
     let h = hub.clone();
     go("obs", Box::new(move || obs::run(h, ob_rx)))?;
     let h = hub.clone();
-    go("sound", Box::new(move || sound::run(so_rx, |e| h.toast(&e))))?;
+    go("sound", Box::new(move || sound::run(so_rx, h)))?;
     let h = hub.clone();
     go("meters", Box::new(move || meters::run(h)))?;
     let h = hub.clone();
@@ -608,7 +693,7 @@ fn main() {
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
             start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
-            use_favicon, import_picture, has_ffmpeg, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
+            use_favicon, import_picture, has_ffmpeg, play_sound, stop_sound, sound_shape, sound_devices, add_sound, link_sound, sound_tools, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
         ])

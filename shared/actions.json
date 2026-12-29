@@ -31,10 +31,13 @@
   {"kind": "media.play", "name": "Play / pause", "icon": "play", "fields": []},
   {"kind": "media.next", "name": "Next track", "icon": "skip-forward", "fields": []},
   {"kind": "media.prev", "name": "Previous track", "icon": "skip-back", "fields": []},
-  {"kind": "media.stop", "name": "Stop", "icon": "square", "fields": []},
-  {"kind": "sound.play", "name": "Play sound", "icon": "audio-lines", "fields": [{"k": "path", "label": "Sound file", "type": "sound"}, {"k": "volume", "label": "Volume (%)", "type": "number", "default": 80, "min": 0, "max": 100}, {"k": "restart", "label": "Pressing again", "type": "select", "default": "restart", "options": [["restart", "Starts over"], ["stop", "Stops it"], ["overlap", "Plays on top"]]}], "desc": "Your own soundboard: MP3, WAV, OGG or FLAC."},
-  {"kind": "sound.random", "name": "Random sound from a folder", "icon": "dice-5", "fields": [{"k": "path", "label": "Folder with sounds", "type": "folder"}, {"k": "volume", "label": "Volume in percent", "type": "number", "default": 80, "min": 0, "max": 100}]},
-  {"kind": "sound.stop", "name": "Stop all sounds", "icon": "volume-off", "fields": []}
+  {"kind": "media.stop", "name": "Stop", "icon": "square", "fields": []}
+]},
+{"name":"Soundboard","icon":"megaphone","actions":[
+  {"kind": "sound.play", "name": "Play sound", "icon": "audio-lines", "fields": [{"k": "path", "label": "Sound", "type": "sound"}, {"k": "volume", "label": "Volume (%)", "type": "number", "default": 100, "min": 0, "max": 200}, {"k": "restart", "label": "Pressing again", "type": "select", "default": "restart", "options": [["restart", "Starts over"], ["stop", "Stops it"], ["overlap", "Plays on top"], ["loop", "Stops it, and it repeats until then"]]}], "desc": "Memes, effects and your own sounds."},
+  {"kind": "sound.random", "name": "Random sound", "icon": "dice-5", "fields": [{"k": "from", "label": "Choose from", "type": "select", "default": "fav", "options": [["fav", "My favourites"], ["mine", "My sounds"], ["Memes", "Memes"], ["Show", "Show"], ["Games", "Games"], ["Signals", "Signals"], ["Classics", "Classics"], ["Atmosphere", "Atmosphere"], ["Robot voice", "Robot voice"], ["folder", "A folder on this PC"]]}, {"k": "path", "label": "Folder with sounds", "type": "folder", "show": "from=folder"}, {"k": "volume", "label": "Volume (%)", "type": "number", "default": 100, "min": 0, "max": 200}]},
+  {"kind": "sound.stop", "name": "Stop all sounds", "icon": "volume-off", "fields": []},
+  {"kind": "sound.volume", "name": "Soundboard volume", "icon": "audio-lines", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "up", "options": [["up", "Louder"], ["down", "Quieter"], ["set", "Set level"]]}, {"k": "value", "label": "Percent", "type": "number", "default": 5, "min": 0, "max": 200}], "dial": true, "desc": "Only changes the soundboard, not your other programs."}
 ]},
 {"name":"Sound","icon":"volume-2","actions":[
   {"kind": "vol.mute", "name": "Mute sound", "icon": "volume-2", "fields": [{"k": "mode", "label": "What it does", "type": "select", "default": "toggle", "options": [["toggle", "Switch on/off"], ["on", "Always mute"], ["off", "Always unmute"]]}], "icon_on": "volume-x"},

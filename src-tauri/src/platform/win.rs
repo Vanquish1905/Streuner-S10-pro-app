@@ -1048,3 +1048,10 @@ mod tests {
         assert!(image::load_from_memory(&hit.0).is_ok());
     }
 }
+
+pub const BOARD: &str = "";
+
+/// Windows needs a driver for this, such as VB-CABLE.
+pub fn virtual_mic(on: bool) -> Res {
+    if on { Err("This only exists on Linux".into()) } else { Ok(()) }
+}

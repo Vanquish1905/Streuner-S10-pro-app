@@ -201,6 +201,10 @@ pub struct Settings {
     pub video_fps: u32,
     /// How much darker a video is behind a key, in percent.
     pub video_dim: u32,
+    /// Volume of the soundboard in percent, up to 200.
+    pub sound_volume: u32,
+    /// Where sounds play as well, so others hear them. "virtual" = our own microphone on Linux.
+    pub sound_out: String,
     pub swipe_pages: bool,
     pub swipe_invert: bool,
     pub auto_profile: bool,
@@ -231,6 +235,8 @@ impl Default for Settings {
             seamless: false,
             video_fps: 15,
             video_dim: 25,
+            sound_volume: 100,
+            sound_out: String::new(),
             swipe_pages: true,
             swipe_invert: false,
             auto_profile: true,
@@ -253,6 +259,31 @@ pub struct Config {
     pub settings: Settings,
     pub profiles: Vec<Profile>,
     pub active_profile: String,
+    /// Sounds the user added to the soundboard.
+    pub sounds: Vec<Sound>,
+    /// Favourite sounds, own and ready-made ones.
+    pub sound_favs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    /// "file:" and its name in the assets.
+    pub file: String,
+    pub name: String,
+    pub icon: String,
+    /// In percent, up to 200.
+    pub volume: u32,
+    /// Where it starts and ends in seconds; an end of 0 means all of it.
+    pub start: f32,
+    pub end: f32,
+    pub secs: f32,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { file: String::new(), name: String::new(), icon: String::new(), volume: 100, start: 0.0, end: 0.0, secs: 0.0 }
+    }
 }
 
 /// Kept in a separate file that is never sent to the GUI or exported.
@@ -290,6 +321,10 @@ pub fn modernize(v: &mut Value) {
                     };
                     m.insert("kind".into(), kind.into());
                     m.insert("p".into(), serde_json::json!({k: n}));
+                }
+                // Only folders were possible.
+                Some("sound.random") if m.get("p").is_some_and(|p| p["from"].is_null()) => {
+                    m["p"]["from"] = "folder".into();
                 }
                 // Discord has no keybind for this.
                 Some("discord.noise") => {

@@ -421,6 +421,28 @@ pub fn audio_devices(input: bool) -> Res<Vec<AudioDevice>> {
         .collect())
 }
 
+/// Name of the device the virtual microphone listens to.
+pub const BOARD: &str = "s10_board";
+
+/// A microphone for voice chats with your voice and the soundboard, while the app runs.
+pub fn virtual_mic(on: bool) -> Res {
+    // Also what an earlier start may have left behind.
+    for l in output("pactl", &["list", "short", "modules"])?.lines().filter(|l| l.contains("s10_board") || l.contains("s10_mic")) {
+        let _ = output("pactl", &["unload-module", l.split('\t').next().unwrap_or("")]);
+    }
+    if !on {
+        return Ok(());
+    }
+    let err = |e: String| format!("The microphone for the soundboard can't be created: {e}");
+    output("pactl", &["load-module", "module-null-sink", "sink_name=s10_board", "sink_properties=device.description=S10-Studio-Soundboard"]).map_err(err)?;
+    // Without a real microphone, the others only hear the sounds.
+    let mics = audio_devices(true).unwrap_or_default();
+    if let Some(m) = mics.iter().find(|m| m.default).or(mics.first()) {
+        let _ = output("pactl", &["load-module", "module-loopback", &format!("source={}", m.id), "sink=s10_board", "latency_msec=30"]);
+    }
+    output("pactl", &["load-module", "module-remap-source", "master=s10_board.monitor", "source_name=s10_mic", "source_properties=device.description=S10-Studio-Microphone"]).map(|_| ()).map_err(err)
+}
+
 pub fn set_audio_device(input: bool, id: &str) -> Res {
     let (kind, _) = target(input);
     output("pactl", &[&format!("set-default-{kind}"), id]).map(|_| ())
