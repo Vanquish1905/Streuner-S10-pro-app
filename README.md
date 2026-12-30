@@ -23,6 +23,8 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 - **Home Assistant**: lights, colors, scenes, sockets, blinds, heating, speakers and sensors, with their state on the key
 - **Soundboard**: 72 ready-made sounds and memes, your own files, and the sound of any link. Cut them, change their volume,
   put them on keys, and let others hear them in Discord or games
+- **Off button**: display and light off with one press, from the deck, the app or its tray icon. Any key, knob or touch turns
+  the deck on again
 - **Volume mixer**: the volume of any app live on the screen, with its icon and a bar that moves with its sound. Finds the
   programs that play sound by itself; turn the knob below to change one, press to mute it
 - **Live display**: clock with digits or hands, date, weather, album cover, song progress, graphs, rings, moon, picture

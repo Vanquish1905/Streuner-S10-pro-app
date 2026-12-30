@@ -119,7 +119,8 @@
       <span class="grow"></span>
       {#if S.update}<button class="main" onclick={() => (S.settings = 'update')}><Icon name="download" size={16} /> Update to {S.update.version}</button>{/if}
       <button class:lit={S.board} aria-pressed={S.board} onclick={() => (S.board = !S.board)}><Icon name="megaphone" size={16} /> Soundboard</button>
-      <button class="ghost state" class:good={!!S.device} onclick={() => (S.settings = 'test')}><i></i>{S.device?.name ?? 'No deck connected'}</button>
+      <button class="ghost state" class:good={!!S.device} onclick={() => (S.settings = 'test')}><i class:off={S.asleep}></i>{S.device?.name ?? 'No deck connected'}{S.device && S.asleep ? ' (off)' : ''}</button>
+      <button class="icon" class:lit={S.asleep} disabled={!S.device} aria-pressed={S.asleep} aria-label={S.asleep ? 'Turn the deck on' : 'Turn the deck off'} title={S.asleep ? 'Turn the deck on' : 'Turn the deck off. Any key on it turns it on again.'} onclick={() => call('sleep_deck', { off: !S.asleep })}><Icon name="power" size={16} /></button>
       <button onclick={() => (S.settings = 'general')}><Icon name="settings" size={16} /> Settings</button>
     </header>
     {#if S.board}<main><Soundboard /></main>{:else}<main>
@@ -182,7 +183,8 @@
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
   hr { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
   .state i { width: 9px; height: 9px; border-radius: 50%; background: var(--red); }
-  .state.good i { background: var(--green); }
+  .state.good i.off { background: var(--dim); }
+  .state.good i:not(.off) { background: var(--green); }
   .banner { display: flex; align-items: center; gap: 12px; background: color-mix(in srgb, var(--yellow) 16%, transparent); border-radius: 12px; padding: 10px 14px; width: min(100%, 640px); }
   .tall { max-height: calc(100vh - 210px); overflow-y: auto; }
   .making { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: rgb(0 0 0 / 0.55); }

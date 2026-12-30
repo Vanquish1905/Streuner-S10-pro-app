@@ -161,6 +161,12 @@ fn goto_page(hub: Hubs, profile: String, page: String) {
     hub.send(Msg::Goto { profile, page });
 }
 
+/// Switches the deck off or on.
+#[tauri::command]
+fn sleep_deck(hub: Hubs, off: bool) {
+    hub.send(Msg::Sleep(Some(off)));
+}
+
 /// Pressing a control in the GUI does the same as on the deck.
 #[tauri::command]
 fn press(hub: Hubs, input: protocol::Input) {
@@ -692,7 +698,7 @@ fn main() {
         .manage(Pending::default())
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
-            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, list_apps, app_icon, use_app_icon,
+            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, sleep_deck, list_apps, app_icon, use_app_icon,
             use_favicon, import_picture, has_ffmpeg, play_sound, stop_sound, sound_shape, sound_devices, add_sound, link_sound, sound_tools, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
@@ -706,14 +712,16 @@ fn main() {
             app.manage(start_threads(h, dir)?);
 
             let open = MenuItem::with_id(app, "open", "Open S10 Studio", true, None::<&str>)?;
+            let off = MenuItem::with_id(app, "sleep", "Turn the deck off or on", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let tray = TrayIconBuilder::with_id("tray")
                 .icon(app.default_window_icon().ok_or("no icon")?.clone())
                 .tooltip("S10 Studio")
-                .menu(&Menu::with_items(app, &[&open, &exit])?)
+                .menu(&Menu::with_items(app, &[&open, &off, &exit])?)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id().as_ref() {
                     "open" => show_window(app),
+                    "sleep" => app.state::<Shared>().send(Msg::Sleep(None)),
                     "quit" => quit(app),
                     _ => {}
                 })

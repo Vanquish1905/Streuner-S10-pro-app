@@ -325,8 +325,17 @@ impl Engine {
                 self.set_profile(&profile);
                 self.goto(page);
             }
+            Msg::Sleep(off) => {
+                let asleep = self.overlay == Some(Overlay::Sleep);
+                match off.unwrap_or(!asleep) {
+                    true => self.sleep(),
+                    false if asleep => self.wake(),
+                    false => {}
+                }
+            }
             Msg::GuiOpened => {
                 self.gui = [0; TILES];
+                self.hub.event("asleep", json!(self.overlay == Some(Overlay::Sleep)));
                 self.hub.event("device", json!(*self.hub.device.lock().unwrap()));
                 self.tell_position();
             }
@@ -369,7 +378,15 @@ impl Engine {
         }
     }
 
+    /// The display and the light are off.
+    fn dark(&self) -> bool {
+        self.overlay.is_some_and(|o| self.screen(o).0 == "off")
+    }
+
     fn send_light(&self) {
+        if self.dark() {
+            return;
+        }
         let s = &self.cfg.settings;
         let mut p = vec![proto::brightness(self.brightness)];
         if s.led_on {
@@ -397,7 +414,7 @@ impl Engine {
         self.sent = [0; TILES];
         let (mode, picture) = self.screen(o);
         match mode {
-            "off" => self.raw(vec![proto::sleep()]),
+            "off" => self.raw(vec![proto::led_brightness(0), proto::sleep()]),
             "boot" => {
                 self.raw(vec![proto::disconnect()]);
                 self.detached = true;
@@ -409,6 +426,25 @@ impl Engine {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Switched off by the user.
+    fn sleep(&mut self) {
+        if self.overlay != Some(Overlay::Sleep) {
+            self.release_all(); // letting go of a key isn't noticed any more
+            self.leave();
+            self.enter(Overlay::Sleep);
+            self.hub.event("asleep", json!(true));
+        }
+    }
+
+    fn wake(&mut self) {
+        self.leave();
+        self.hub.event("asleep", json!(false));
+        let s = &self.cfg.settings;
+        if (s.lock.mode != "none" || s.lock_input) && os::is_locked() {
+            self.enter(Overlay::Lock);
         }
     }
 
@@ -435,6 +471,8 @@ impl Engine {
         let locked = lock_matters && os::is_locked();
         match (locked, self.overlay) {
             (true, Some(Overlay::Lock)) => {}
+            // Stays off, but nothing may go on behind the lock screen.
+            (true, Some(Overlay::Sleep)) => crate::macros::stop_all(&self.hub),
             (true, _) => {
                 self.release_all();
                 crate::macros::stop_all(&self.hub);
@@ -561,7 +599,7 @@ impl Engine {
         if matches!(self.overlay, Some(Overlay::Idle | Overlay::Sleep)) {
             // The first press only wakes the deck.
             if !matches!(input, Input::Key { down: false, .. } | Input::Push { down: false, .. }) {
-                self.leave();
+                self.wake();
             }
             return;
         }
@@ -724,7 +762,7 @@ impl Engine {
                 self.auto_from = None;
                 self.set_profile(a.str("profile"));
             }
-            "deck.sleep" => self.enter(Overlay::Sleep),
+            "deck.sleep" => self.sleep(),
             "deck.brightness" => {
                 let v = a.num("value", 10.0) as i32;
                 let b = match a.str("mode") {
@@ -733,7 +771,9 @@ impl Engine {
                     _ => self.brightness as i32 + v,
                 };
                 self.brightness = b.clamp(1, 100) as u8;
-                self.raw(vec![proto::brightness(self.brightness)]);
+                if !self.dark() {
+                    self.raw(vec![proto::brightness(self.brightness)]);
+                }
                 self.hub.event("brightness", json!(self.brightness));
             }
             "deck.knob" => {
@@ -1484,16 +1524,38 @@ mod tests {
         let r = rig("sleep", |c, _| {
             c.profiles[0].pages[0].dials[0].press = act("deck.sleep", json!({}));
             c.profiles[0].pages[0].keys[0] = key("obs.record", json!({}));
+            c.settings.led_on = true;
         });
         r.hub.update(|s| s.obs.connected = true);
         r.send(Input::Push { i: 0, down: true });
         r.until("off", |r| r.deck.lock().unwrap().log.contains(&"HAN".to_string()));
+        r.send(Input::Push { i: 0, down: false });
         r.deck.lock().unwrap().tiles.clear();
+        r.deck.lock().unwrap().log.clear();
+        r.hub.cfg.write().unwrap().settings.brightness = 33;
+        r.hub.send(Msg::Config);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(r.deck.lock().unwrap().log.is_empty() && r.deck.lock().unwrap().tiles.is_empty(), "it has to stay off");
         r.tap(0);
         r.until("awake and redrawn", |r| r.deck.lock().unwrap().tiles.len() == TILES);
         assert!(r.obs.try_recv().is_err(), "the waking press must not run the key");
         r.tap(0);
         assert!(matches!(r.obs.recv_timeout(Duration::from_secs(3)), Ok(crate::obs::Cmd::Request("ToggleRecord", _))));
+
+        // The button in the window: off, and on again.
+        let asleep = |r: &Rig| r.events.lock().unwrap().iter().rev().find(|e| e.0 == "asleep").map(|e| e.1 == true);
+        for want in [true, false] {
+            r.deck.lock().unwrap().log.clear();
+            r.hub.send(Msg::Sleep(None));
+            r.until("switched", |r| asleep(r) == Some(want) && r.deck.lock().unwrap().log.contains(&if want { "HAN" } else { "DIS" }.to_string()));
+        }
+        // A knob or the touch strip wakes it as well.
+        for input in [Input::Turn { i: 2, dir: 1 }, Input::Touch { i: 1 }] {
+            r.hub.send(Msg::Sleep(Some(true)));
+            r.until("off", |r| asleep(r) == Some(true));
+            r.send(input);
+            r.until("on", |r| asleep(r) == Some(false));
+        }
     }
 
     #[test]

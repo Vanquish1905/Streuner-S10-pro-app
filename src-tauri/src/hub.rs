@@ -70,6 +70,8 @@ pub enum Msg {
     /// Live tiles of this kind should ask again soon.
     Stale(&'static str),
     Goto { profile: String, page: String },
+    /// Switches the deck off or on; `None` changes to the other.
+    Sleep(Option<bool>),
     GuiOpened,
     BootPicture(Vec<u8>, Sender<Result<(), String>>),
     TestSeamless,

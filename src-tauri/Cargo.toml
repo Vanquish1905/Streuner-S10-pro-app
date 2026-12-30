@@ -1,6 +1,6 @@
 [package]
 name = "s10-studio"
-version = "0.8.0"
+version = "0.8.1"
 authors = ["Vanquish1905 <187985902+Vanquish1905@users.noreply.github.com>"]
 description = "Fast, friendly control software for the Streonor S10 Pro"
 license = "GPL-3.0-only"

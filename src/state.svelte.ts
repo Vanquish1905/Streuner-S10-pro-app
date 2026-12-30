@@ -44,6 +44,8 @@ export const S = $state({
   sel: null as Sel | null,
   device: null as null | { name: string; serial: string; firmware: string; id: string },
   deviceError: '',
+  /** The deck was switched off. */
+  asleep: false,
   services: { obs: {} as Obs },
   secrets: {} as Record<string, boolean>,
   autostart: false,
@@ -333,6 +335,7 @@ export async function boot() {
   const on = <T>(name: string, f: (v: T) => void) => listen<T>(name, (e) => f(e.payload));
   let quiet: ReturnType<typeof setTimeout>;
   on<number>('video_fps', (n) => { S.videoFps = n; clearTimeout(quiet); quiet = setTimeout(() => (S.videoFps = -1), 2500); });
+  on<boolean>('asleep', (x) => (S.asleep = x));
   on<string[]>('sounds', (l) => (S.playing = l));
   on<number>('sound_volume', (v) => (S.cfg.settings.sound_volume = v));
   on<{ text: string }>('stream', (e) => (S.stream = e.text));
