@@ -1,7 +1,7 @@
 [
 {"name":"Open","icon":"rocket","actions":[
   {"kind": "app.open", "name": "Open app", "icon": "app-window", "fields": [{"k": "app", "label": "App", "type": "app"}, {"k": "args", "label": "Extra arguments", "type": "text", "advanced": true}], "desc": "Start any program on this PC. Uses the app's own icon."},
-  {"kind": "web.open", "name": "Open website", "icon": "globe", "fields": [{"k": "url", "label": "Address", "type": "url"}, {"k": "private", "label": "Open in a private window", "type": "bool", "default": false}], "desc": "Opens in your browser. The site's logo becomes the icon."},
+  {"kind": "web.open", "name": "Open website", "icon": "globe", "fields": [{"k": "url", "label": "Address", "type": "url"}, {"k": "browser", "label": "Browser", "type": "browser", "default": ""}, {"k": "private", "label": "Open in a private window", "type": "bool", "default": false}], "desc": "The site's logo becomes the icon."},
   {"kind": "file.open", "name": "Open file", "icon": "file", "fields": [{"k": "path", "label": "File", "type": "file"}]},
   {"kind": "folder.open", "name": "Open folder on PC", "icon": "folder-open", "fields": [{"k": "path", "label": "Folder", "type": "folder"}]},
   {"kind": "cmd.run", "name": "Run command", "icon": "terminal", "fields": [{"k": "cmd", "label": "Command", "type": "textarea"}], "desc": "Runs in the background with your normal user rights."},

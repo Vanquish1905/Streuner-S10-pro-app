@@ -22,6 +22,12 @@ pub struct App {
     pub suggested: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Browser {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AudioDevice {
     pub id: String,
@@ -119,7 +125,8 @@ fn private_flag(name: &str) -> Option<&'static str> {
     ].into_iter().find(|b| b.0.iter().any(|n| name.contains(n))).map(|b| b.1)
 }
 
-const NO_PRIVATE: &str = "Your standard browser can't be told to open a private window. This works with Chrome, Edge, Firefox, Brave, Opera, Vivaldi and similar browsers.";
+const NO_BROWSER: &str = "The browser of this key is no longer installed";
+const NO_PRIVATE: &str = "This browser can't be told to open a private window. This works with Chrome, Edge, Firefox, Brave, Opera, Vivaldi and similar browsers.";
 
 /// A window: its number and what its program is called, lower case.
 pub type Window = (u64, Vec<String>);

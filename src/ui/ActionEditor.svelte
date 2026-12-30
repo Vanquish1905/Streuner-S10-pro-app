@@ -21,6 +21,7 @@
   let outs = $state<{ id: string; name: string }[]>([]);
   let ins = $state<{ id: string; name: string }[]>([]);
   let sounding = $state<string[]>([]);
+  let webs = $state<{ id: string; name: string }[]>([]);
   let busy = $state(false);
 
   const set = (k: string, v: any) => onset({ ...action, p: { ...p, [k]: v } });
@@ -41,6 +42,7 @@
   $effect(() => {
     const t = kind?.fields.map((f) => f.type) ?? [];
     if (t.includes('audio_out')) call('audio_devices', { input: false }).then((d) => (outs = d ?? []));
+    if (t.includes('browser')) call('browsers').then((d) => (webs = d ?? []));
     if (t.includes('audio_in')) call('audio_devices', { input: true }).then((d) => (ins = d ?? []));
     if (t.includes('audio_app')) call('audio_apps').then((d) => (sounding = d ?? []));
   });
@@ -106,6 +108,12 @@
           {#if tile}<button class="icon" title="Get the site's logo again" aria-label="Get the site's logo again" disabled={busy || !val(f)}
             onclick={() => { tile.icon = ''; tile.icon_auto = false; site(); }}><Icon name={busy ? 'loader' : 'refresh-cw'} size={15} /></button>{/if}
         </div>
+      {:else if f.type === 'browser'}
+        <select value={val(f)} onchange={(e) => set(f.k, e.currentTarget.value)}>
+          <option value="">My standard browser</option>
+          {#each webs as b (b.id)}<option value={b.id}>{b.name}</option>{/each}
+          {#if val(f) && !webs.some((b) => b.id === val(f))}<option value={val(f)}>No longer installed</option>{/if}
+        </select>
       {:else if f.type === 'app'}
         <AppPicker value={val(f)} onpick={(a) => { const old = String(p.app_name ?? ''); onset({ ...action, p: { ...p, app: a.id, app_name: a.name } }); if (tile) applyApp(tile, a, old); }} />
       {:else if f.type === 'sound'}<SoundField value={val(f)} onset={(v) => set(f.k, v)} />

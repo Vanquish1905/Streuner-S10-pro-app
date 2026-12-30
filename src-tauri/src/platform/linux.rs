@@ -819,19 +819,45 @@ pub fn app_names(id: &str) -> Vec<String> {
     v
 }
 
-pub fn open_private(url: &str) -> Res {
-    let id = output("xdg-settings", &["get", "default-web-browser"])?;
-    let text = find_desktop(id.trim()).ok_or("No standard browser is set")?;
+/// Programs that say they can open web addresses.
+pub fn browsers() -> Vec<Browser> {
+    let mut v: Vec<Browser> = desktop_files().into_iter().filter_map(|(id, path)| {
+        let text = fs::read_to_string(path).ok()?;
+        let d = parse_desktop(&text);
+        let web = d.get("MimeType")?.split(';').any(|m| m == "x-scheme-handler/https");
+        let hidden = ["NoDisplay", "Hidden"].iter().any(|k| d.get(k) == Some(&"true"));
+        (web && !hidden && d.contains_key("Exec")).then(|| Browser { id, name: d.get("Name").unwrap_or(&"?").to_string() })
+    }).collect();
+    v.sort_by_key(|b| b.name.to_lowercase());
+    v
+}
+
+/// Opens an address in this browser, or in the standard one if it is empty.
+pub fn open_web(browser: &str, url: &str, private: bool) -> Res {
+    if browser.is_empty() && !private {
+        return open(url);
+    }
+    let (id, gone) = match browser {
+        "" => (output("xdg-settings", &["get", "default-web-browser"])?.trim().to_string(), "No standard browser is set"),
+        b => (b.to_string(), NO_BROWSER),
+    };
+    let text = find_desktop(&id).ok_or(gone)?;
     let mut argv = parse_exec(parse_desktop(&text).get("Exec").ok_or("The browser has no start command")?);
     argv.retain(|a| !a.starts_with("@@"));
-    let flag = private_flag(&format!("{} {}", id, argv.join(" "))).ok_or(NO_PRIVATE)?;
+    if private {
+        argv.push(private_flag(&format!("{id} {}", argv.join(" "))).ok_or(NO_PRIVATE)?.into());
+    }
     let mut c = command(argv.first().ok_or("The browser has no start command")?);
-    c.args(&argv[1..]).arg(flag).arg(url);
+    c.args(&argv[1..]).arg(url);
     spawn(c)
 }
 
-pub fn browser() -> Vec<String> {
-    output("xdg-settings", &["get", "default-web-browser"]).map(|s| app_names(s.trim())).unwrap_or_default()
+/// What the windows of this browser, or of the standard one, may be called.
+pub fn browser_names(browser: &str) -> Vec<String> {
+    match browser {
+        "" => output("xdg-settings", &["get", "default-web-browser"]).map(|s| app_names(s.trim())).unwrap_or_default(),
+        b => app_names(b),
+    }
 }
 
 pub fn allow_front() {}

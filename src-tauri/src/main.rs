@@ -178,6 +178,11 @@ fn list_apps() -> Vec<platform::App> {
     platform::list_apps()
 }
 
+#[tauri::command(async)]
+fn browsers() -> Vec<platform::Browser> {
+    platform::browsers()
+}
+
 /// Small preview for the app list.
 #[tauri::command(async)]
 fn app_icon(id: String) -> Option<String> {
@@ -698,7 +703,7 @@ fn main() {
         .manage(Pending::default())
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
-            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, sleep_deck, list_apps, app_icon, use_app_icon,
+            start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, sleep_deck, list_apps, browsers, app_icon, use_app_icon,
             use_favicon, import_picture, has_ffmpeg, play_sound, stop_sound, sound_shape, sound_devices, add_sound, link_sound, sound_tools, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update

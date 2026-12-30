@@ -11,6 +11,7 @@ use windows::{
         System::{
             Com::{StructuredStorage::PropVariantToStringAlloc, *},
             Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, SetSuspendState, SYSTEM_POWER_STATUS},
+            Registry::*,
             RemoteDesktop::*,
             Shutdown::LockWorkStation,
             SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -621,15 +622,84 @@ fn browser_file() -> Res<String> {
     Ok(String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)]))
 }
 
-pub fn open_private(url: &str) -> Res {
-    let file = browser_file()?;
-    let name = file.rsplit('\\').next().unwrap_or("");
-    let flag = private_flag(name).ok_or(NO_PRIVATE)?;
-    Command::new(&file).arg(flag).arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+const BROWSERS: &str = "Clients\\StartMenuInternet";
+
+/// Where browsers register: for this user, for everyone, and 32-bit ones.
+fn browser_roots() -> [(HKEY, String); 3] {
+    [(HKEY_CURRENT_USER, format!("SOFTWARE\\{BROWSERS}")), (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\{BROWSERS}")), (HKEY_LOCAL_MACHINE, format!("SOFTWARE\\WOW6432Node\\{BROWSERS}"))]
+}
+
+/// The unnamed text value of a registry key.
+fn reg_text(root: HKEY, path: &str) -> Option<String> {
+    let mut buf = [0u16; 2048];
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    let r = unsafe { RegGetValueW(root, &HSTRING::from(path), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut len)) };
+    r.is_ok().then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)])).filter(|s| !s.is_empty())
+}
+
+fn reg_keys(root: HKEY, path: &str) -> Vec<String> {
+    let mut out = vec![];
+    unsafe {
+        let mut k = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(path), None, KEY_READ, &mut k).is_err() {
+            return out;
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(k, i, Some(PWSTR(name.as_mut_ptr())), &mut len, None, None, None, None).is_err() {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        let _ = RegCloseKey(k);
+    }
+    out
+}
+
+/// The program in a start command: `"C:\\a b\\x.exe" -flag` or `C:\\a b\\x.exe`.
+fn program(cmd: &str) -> String {
+    match cmd.strip_prefix('"') {
+        Some(c) => c.split('"').next().unwrap_or("").into(),
+        None => cmd.to_ascii_lowercase().find(".exe").map_or(cmd, |i| &cmd[..i + 4]).into(),
+    }
+}
+
+/// The file of a registered browser, if it is still there.
+fn registered(id: &str) -> Option<String> {
+    let cmd = |(root, path): (HKEY, String)| reg_text(root, &format!("{path}\\{id}\\shell\\open\\command"));
+    browser_roots().into_iter().filter_map(cmd).map(|c| program(&c)).find(|f| Path::new(f).is_file())
+}
+
+pub fn browsers() -> Vec<Browser> {
+    let mut v: Vec<Browser> = vec![];
+    for (root, path) in browser_roots() {
+        for id in reg_keys(root, &path) {
+            // Internet Explorer only opens Edge these days.
+            if !id.eq_ignore_ascii_case("IEXPLORE.EXE") && !v.iter().any(|b| b.id == id) && registered(&id).is_some() {
+                v.push(Browser { name: reg_text(root, &format!("{path}\\{id}")).unwrap_or(id.clone()), id });
+            }
+        }
+    }
+    v.sort_by_key(|b| b.name.to_lowercase());
+    v
+}
+
+/// Opens an address in this browser, or in the standard one if it is empty.
+pub fn open_web(browser: &str, url: &str, private: bool) -> Res {
+    if browser.is_empty() && !private {
+        return open(url);
+    }
+    let file = if browser.is_empty() { browser_file()? } else { registered(browser).ok_or(NO_BROWSER)? };
+    let mut c = Command::new(&file);
+    if private {
+        c.arg(private_flag(&format!("{} {browser}", file.rsplit('\\').next().unwrap_or(""))).ok_or(NO_PRIVATE)?);
+    }
+    c.arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Browsers bring themselves to the front here once they are allowed to.
-pub fn browser() -> Vec<String> {
+pub fn browser_names(_: &str) -> Vec<String> {
     vec![]
 }
 
@@ -1054,4 +1124,33 @@ pub const BOARD: &str = "";
 /// Windows needs a driver for this, such as VB-CABLE.
 pub fn virtual_mic(on: bool) -> Res {
     if on { Err("This only exists on Linux".into()) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn finds_registered_browsers() {
+        assert_eq!(program(r#""C:\a b\x.exe" -osint"#), r"C:\a b\x.exe");
+        assert_eq!(program(r"C:\a b\X.EXE -y"), r"C:\a b\X.EXE");
+        let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let base = format!("SOFTWARE\\{BROWSERS}");
+        let set = |path: &str, text: &str| {
+            let w: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(format!("{base}\\{path}")), PCWSTR::null(), REG_SZ.0, Some(w.as_ptr().cast()), w.len() as u32 * 2) };
+            assert!(r.is_ok());
+        };
+        set("S10Test", "S10 Test Browser");
+        set("S10Test\\shell\\open\\command", &format!("\"{me}\""));
+        set("S10Gone", "Removed Browser");
+        set("S10Gone\\shell\\open\\command", "\"C:\\nothing\\here.exe\"");
+        let all = browsers();
+        for k in ["S10Test", "S10Gone"] {
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(format!("{base}\\{k}"))) };
+        }
+        assert!(all.contains(&Browser { id: "S10Test".into(), name: "S10 Test Browser".into() }), "{all:?}");
+        assert!(!all.iter().any(|b| b.id == "S10Gone"), "{all:?}");
+        assert_eq!(open_web("S10Gone", "https://a.b", false), Err(NO_BROWSER.to_string()));
+    }
 }

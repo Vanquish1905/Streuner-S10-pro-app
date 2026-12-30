@@ -34,7 +34,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
   shows its value on the strip above it
 - **Ready-made profiles**: open the profile menu and choose **Ready-made profiles**
 - **Apps**: finds every app on the PC, suggests some, and is searchable. Opened programs come to the front. The key gets the app's own icon and name
-- **Websites**: open normally or in a private window. The key gets the site's logo. You can always choose another icon
+- **Websites**: open in any of your browsers, normally or in a private window. The key gets the site's logo. You can always choose another icon
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
 - **Pictures for the whole deck**: startup screen, PC locked, deck not in use, and behind the keys of any page
 - **Background videos**: a video or GIF behind the keys, on the lock screen or when the deck isn't in use, with the FPS you set
