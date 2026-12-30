@@ -33,7 +33,7 @@
   <button class="shot" onclick={pick} aria-label={video ? 'Choose a picture or video' : 'Choose a picture'}>
     {#if web}<span class="dim"><Icon name="globe" size={26} />Video from {site(value)}</span>{:else if value}<Picture name={value} panel />{:else}<span class="dim"><Icon name={video ? 'film' : 'image-up'} size={26} />Click or drop a picture{video ? ' or video' : ''}</span>{/if}
   </button>
-  {#if value}<div class="row"><button class="small" onclick={pick}>Change</button><button class="small ghost" onclick={() => onset('')}>Remove</button></div>{/if}
+  {#if value}<div class="row"><button class="small" onclick={pick}>Change</button><button class="small" onclick={() => (S.crop = { value, onset })}>Move and zoom</button><button class="small ghost" onclick={() => onset('')}>Remove</button></div>{/if}
   {#if video}
     <form class="row" onsubmit={(e) => { e.preventDefault(); use(); }}>
       <input class="grow" placeholder="…or paste a link to a video" aria-label="Link to a video" bind:value={url} oninput={() => (mb = 0)} />
@@ -55,6 +55,7 @@
   .box { display: flex; flex-direction: column; gap: 6px; width: 250px; }
   .shot { width: 250px; aspect-ratio: 5 / 3; padding: 0; overflow: hidden; background: var(--bg); border-style: dashed; }
   .shot span { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+  .row button { white-space: nowrap; }
   .fps { display: flex; flex-direction: column; gap: 4px; }
   .num { width: 64px; }
 </style>

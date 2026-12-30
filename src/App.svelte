@@ -5,6 +5,7 @@
   import Icon from './ui/Icon.svelte';
   import Inspector from './ui/Inspector.svelte';
   import Library from './ui/Library.svelte';
+  import Crop from './ui/Crop.svelte';
   import Backgrounds from './ui/Backgrounds.svelte';
   import Soundboard from './ui/Soundboard.svelte';
   import Settings from './ui/Settings.svelte';
@@ -88,7 +89,7 @@
 </script>
 
 <svelte:window onkeydown={keys}
-  onpointerdown={(e) => { if (menu && !document.querySelector('.menu')?.parentElement?.contains(e.target as Node)) menu = ''; }}
+  onpointerdown={(e) => { if (menu && !(e.target as HTMLElement).closest?.('.back') && !document.querySelector('.menu')?.parentElement?.contains(e.target as Node)) menu = ''; }}
   oncontextmenu={(e) => !(e.target as HTMLElement).matches('input, textarea') && e.preventDefault()}
   ondragover={(e) => e.preventDefault()} ondrop={(e) => e.preventDefault()} />
 {#if !S.ready}
@@ -154,6 +155,7 @@
   </div>
   {#if S.settings}<Settings />{/if}
   {#if S.templates}<Templates />{/if}
+  {#if S.crop}{#key S.crop}<Crop />{/key}{/if}
   {#if S.making}
     <div class="making"><div role="dialog" aria-label={S.making.title ?? 'Reading the video'}>
       {#if S.making.video}<span class="film" {@attach (n: HTMLElement) => { const v = S.making?.video; if (v) n.replaceChildren(v); }}></span>{/if}

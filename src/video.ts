@@ -3,7 +3,7 @@ import { S, call, toast, toBase64 } from './state.svelte';
 
 export const VIDEOS = ['mp4', 'm4v', 'webm', 'mkv', 'mov', 'avi'];
 const PICTURES = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'];
-const [W, H, RATE, SHORT] = [800, 480, 30, 120];
+const [W, H, SIDE, RATE, SHORT] = [800, 480, 1600, 30, 120];
 
 const isVideo = (name: string) => VIDEOS.includes(name.split('.').pop()!.toLowerCase());
 
@@ -36,8 +36,13 @@ export async function choose(videos: boolean): Promise<string | undefined> {
   return r ?? undefined;
 }
 
-export const isLink = (name: string) => name.startsWith('url:');
-export const site = (name: string) => { try { return new URL(name.slice(4)).hostname.replace(/^www\./, ''); } catch { return name.slice(4); } };
+/** A name as [its view, the picture itself]; see `View` in config.rs. */
+export function cutView(name: string): [string, string] {
+  const i = name.startsWith('view:') ? name.indexOf('|') + 1 : 0;
+  return [name.slice(0, i), name.slice(i)];
+}
+export const isLink = (name: string) => cutView(name)[1].startsWith('url:');
+export const site = (name: string) => { const u = cutView(name)[1].slice(4); try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return u; } };
 
 /** Checks a pasted link. Gives back the background's name, or how much has to be downloaded first. */
 export async function link(url: string): Promise<{ name?: string; mb?: number } | undefined> {
@@ -90,8 +95,6 @@ async function record(f: File): Promise<string | undefined> {
 }
 
 function play(v: HTMLVideoElement, all: number, stopped: () => boolean) {
-  const c = Object.assign(document.createElement('canvas'), { width: W, height: H });
-  const g = c.getContext('2d', { alpha: false })!;
   // Long videos would take too much space with all their pictures.
   const rate = all <= SHORT ? RATE : Math.min(RATE, Math.max(15, S.cfg.settings.video_fps));
   const quality = all <= SHORT ? 0.8 : 0.7;
@@ -99,6 +102,9 @@ function play(v: HTMLVideoElement, all: number, stopped: () => boolean) {
   let speed = S.linux ? 1 : 48 / rate;
   const k = Math.max(W / v.videoWidth, H / v.videoHeight);
   const [w, h] = [v.videoWidth * k, v.videoHeight * k];
+  // What sticks out of the panel is kept, so it can still be moved.
+  const c = Object.assign(document.createElement('canvas'), { width: Math.min(SIDE, Math.round(w)), height: Math.min(SIDE, Math.round(h)) });
+  const g = c.getContext('2d', { alpha: false })!;
   return new Promise<void>((done, fail) => {
     // Pausing right after starting is no problem.
     const halted = (e: any) => { if (e?.name !== 'AbortError') fail(e); };
@@ -147,7 +153,7 @@ function play(v: HTMLVideoElement, all: number, stopped: () => boolean) {
         }
         if (last) batch.push({ end: Math.round(at * 1000), jpeg: last.jpeg });
         if (batch.length >= 8) send();
-        g.drawImage(v, (W - w) / 2, (H - h) / 2, w, h);
+        g.drawImage(v, (c.width - w) / 2, (c.height - h) / 2, w, h);
         last = { at, jpeg: new Promise((ok, no) => c.toBlob((b) => (b ? toBase64(b).then((s) => ok(s.split(',').pop()!), no) : no()), 'image/jpeg', quality)) };
         if (S.making) S.making.at = at;
       }

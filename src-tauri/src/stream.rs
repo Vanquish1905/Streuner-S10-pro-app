@@ -12,7 +12,6 @@ use crate::{
     film,
     hub::{Msg, Shared},
     platform::Res,
-    protocol::PANEL,
     tools,
 };
 
@@ -223,6 +222,18 @@ pub fn input(url: &str, headers: &str) -> std::process::Command {
     c
 }
 
+/// One picture of a video that isn't playing.
+pub fn snapshot(url: &str) -> Res<image::RgbaImage> {
+    let m = find(url, false)?;
+    let given: Vec<_> = input(&m.url, &m.headers).get_args().map(|a| a.to_os_string()).collect();
+    let (before, i) = given.split_at(given.len() - 2);
+    let at = m.length.map_or(0.0, |l| (l.as_secs_f64() / 4.0).min(10.0)); // the start is often black
+    let o = tools::command("ffmpeg").args(["-v", "error"]).args(before).arg("-ss").arg(format!("{at:.3}")).args(i)
+        .args(["-map", "0:v:0", "-vf"]).arg(film::filter(1)).args(["-frames:v", "1", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "4", "-f", "image2pipe", "-"])
+        .stdin(Stdio::null()).output().map_err(|_| "FFmpeg is missing. Choose the link again to download it.")?;
+    film::decode(&o.stdout).ok_or("This video can't be played right now".into())
+}
+
 fn work(hub: &Shared, url: &str, fps: u32, mut from: Duration, info: &Common) {
     let mut media: Option<Media> = None;
     let mut fails = 0u32;
@@ -271,7 +282,7 @@ fn work(hub: &Shared, url: &str, fps: u32, mut from: Duration, info: &Common) {
         if m.length.is_some_and(|l| from + Duration::from_secs(1) > l) {
             from = Duration::ZERO;
         }
-        match play(hub, m, fps, from, info) {
+        match play(hub, url, m, fps, from, info) {
             End::Stop => return,
             End::Seek => {}
             End::Idle(at) => {
@@ -320,8 +331,7 @@ enum End {
     Over(u64),
 }
 
-fn play(hub: &Shared, m: &Media, fps: u32, from: Duration, info: &Common) -> End {
-    let (w, h) = PANEL;
+fn play(hub: &Shared, url: &str, m: &Media, fps: u32, from: Duration, info: &Common) -> End {
     let mut c = tools::command("ffmpeg");
     // `-ss` has to come before the input to jump instead of reading everything up to there.
     let given: Vec<_> = input(&m.url, &m.headers).get_args().map(|a| a.to_os_string()).collect();
@@ -331,7 +341,7 @@ fn play(hub: &Shared, m: &Media, fps: u32, from: Duration, info: &Common) -> End
         c.arg("-ss").arg(format!("{:.3}", from.as_secs_f64()));
     }
     c.args(i).args(["-map", "0:v:0", "-vf"])
-        .arg(format!("fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,crop={w}:{h}"))
+        .arg(film::filter(fps))
         .args(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "4", "-f", "image2pipe", "-"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let out = {
@@ -373,7 +383,7 @@ fn play(hub: &Shared, m: &Media, fps: u32, from: Duration, info: &Common) -> End
         // After a gap it goes on from here instead of rushing.
         due = if n == 0 || now > due + Duration::from_millis(500) { now + step } else { due + step };
         if let Some(img) = film::decode(&jpeg) {
-            hub.renderer.show_live(Some(Arc::new(img)));
+            hub.renderer.show_live(Some((url.into(), Arc::new(img))));
             let mut i = info.lock().unwrap();
             i.seq += 1;
             i.at = from + step * n as u32;

@@ -46,6 +46,8 @@ export const S = $state({
   deviceError: '',
   /** The deck was switched off. */
   asleep: false,
+  /** The picture that is being moved around, and what to do with its new name. */
+  crop: null as null | { value: string; onset: (v: string) => void },
   services: { obs: {} as Obs },
   secrets: {} as Record<string, boolean>,
   autostart: false,

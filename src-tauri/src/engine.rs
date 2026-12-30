@@ -15,7 +15,7 @@ use std::{
 
 use crate::{
     actions,
-    config::{Action, Config, Dial, Page, Tile},
+    config::{cut_view, Action, Config, Dial, Page, Tile},
     device::Out,
     feeds, film::is_film, stream::{self, is_stream}, meters,
     hub::{Msg, Shared, Status},
@@ -109,6 +109,7 @@ pub struct Engine {
 }
 
 fn moves(picture: &str) -> bool {
+    let picture = cut_view(picture).1;
     is_film(picture) || is_stream(picture)
 }
 
@@ -295,13 +296,13 @@ impl Engine {
                 }
             }
             Msg::Config => {
-                let shown = self.background();
+                let shown = cut_view(&self.background()).1.to_string();
                 let old = std::mem::replace(&mut self.cfg, self.hub.cfg.read().unwrap().clone());
                 self.hub.renderer.forget_pictures();
                 if !self.profile().pages.iter().any(|p| p.id == self.page) {
                     self.page = self.first_page();
                 }
-                if self.background() != shown {
+                if cut_view(&self.background()).1 != shown {
                     self.play_from(Duration::ZERO, true); // a new video starts at its beginning
                 }
                 let (a, b) = (&old.settings, &self.cfg.settings);
@@ -1091,7 +1092,7 @@ impl Engine {
     /// The video that can be seen, on the lock screen or behind the keys.
     fn moving(&self) -> String {
         let covered = self.overlay.map(|o| self.screen(o)).filter(|s| s.0 == "picture" && moves(s.1));
-        covered.map_or_else(|| self.background(), |s| s.1.to_string())
+        cut_view(&covered.map_or_else(|| self.background(), |s| s.1.to_string())).1.to_string()
     }
 
     /// Where the video is, and how long it is. Live streams have no length.
@@ -1235,17 +1236,18 @@ impl Engine {
             self.film.1 |= normal.2.frame.is_some() && (gui || !covered);
             let mut shown = if covered { self.compose_overlay(i, self.overlay.unwrap()) } else { normal.clone() };
             for (x, at, seq, seen) in [(&mut shown, self.video.at, self.video.seq, deck), (&mut normal, self.video.gui_at, self.video.gui_seq, gui)] {
-                if is_stream(&x.1) {
+                let (view, name) = cut_view(&x.1);
+                if is_stream(name) {
                     if seen && wanted.is_none() {
-                        wanted = Some(x.1.clone());
+                        wanted = Some(name.into());
                     }
-                    let ready = self.stream.picture(&x.1).is_some();
+                    let ready = self.stream.picture(name).is_some();
                     self.video.on |= seen && ready;
-                    x.1 = if ready { format!("live#{seq}~{}", self.cfg.settings.video_dim) } else { String::new() };
-                } else if is_film(&x.1) {
-                    let now = self.hub.renderer.moment(&x.1, at);
+                    x.1 = if ready { format!("{view}live#{seq}~{}", self.cfg.settings.video_dim) } else { String::new() };
+                } else if is_film(name) {
+                    let now = self.hub.renderer.moment(name, at);
                     self.video.on |= seen && now.is_some();
-                    x.1 = now.map(|m| format!("{m}~{}", self.cfg.settings.video_dim)).unwrap_or_default();
+                    x.1 = now.map(|m| format!("{view}{m}~{}", self.cfg.settings.video_dim)).unwrap_or_default();
                 }
             }
             let hash = |x: &(Option<Tile>, String, Live)| {

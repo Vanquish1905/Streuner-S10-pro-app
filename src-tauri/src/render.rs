@@ -12,7 +12,7 @@ use std::{
 };
 
 use crate::{
-    config::{Store, Tile},
+    config::{cut_view, Store, Tile, View},
     protocol::{self, PANEL},
 };
 
@@ -207,12 +207,14 @@ pub struct Renderer {
     /// Rings, graphs and the like, which stay the same for many pictures of a video.
     drawn: Mutex<HashMap<String, Option<Arc<RgbaImage>>>>,
     /// What a video from a website shows right now.
-    live: Mutex<Option<Arc<RgbaImage>>>,
+    live: Mutex<Live1>,
     reels: Mutex<HashMap<String, crate::film::Open>>,
-    /// The last pictures of videos, because all tiles need the same one.
+    /// The last pictures of videos, as they are on the panel, because all tiles need the same one.
     shots: Mutex<Vec<(String, Arc<RgbaImage>)>>,
 }
 
+/// The address of a video and its picture.
+type Live1 = Option<(String, Arc<RgbaImage>)>;
 type Film = Arc<Vec<(u64, RgbaImage)>>;
 
 /// The deck gets at most ten pictures a second.
@@ -263,13 +265,14 @@ impl Renderer {
     /// A picture cropped to fill the whole 800x480 panel.
     pub fn panel(&self, name: &str) -> Option<Arc<RgbaImage>> {
         let name = name.split('~').next()?;
-        if name.starts_with("live#") {
-            return self.live.lock().unwrap().clone();
+        let (view, base) = (View::of(name), cut_view(name).1);
+        if base.starts_with("live#") {
+            return self.shot(name, view, || self.live.lock().unwrap().as_ref().map(|l| l.1.clone()));
         }
-        let file = name.strip_prefix("file:")?;
+        let file = base.strip_prefix("file:")?;
         let (film, n) = file.split_once('#').unwrap_or((file, "0"));
         if crate::film::is_film(film) {
-            return self.shot(name, film, n.parse().ok()?);
+            return self.shot(name, view, || Some(Arc::new(self.reel(film)?.picture(n.parse().ok()?)?)));
         }
         let mut c = self.panels.lock().unwrap();
         if let Some(hit) = c.get(name) {
@@ -281,8 +284,8 @@ impl Renderer {
         let img = self
             .store
             .asset(file)
-            .and_then(|p| load_image(&p, PANEL.0))
-            .map(|i| Arc::new(cover(&i, PANEL.0, PANEL.1)));
+            .and_then(|p| load_image(&p, (PANEL.0 as f64 * view.zoom.clamp(1.0, 4.0)) as u32))
+            .map(|i| Arc::new(if view == View::default() { cover(&i, PANEL.0, PANEL.1) } else { place(&i.into_rgba8(), view, true) }));
         c.insert(name.into(), img.clone());
         img
     }
@@ -303,12 +306,13 @@ impl Renderer {
         r.entry(file.into()).or_insert_with(|| self.store.asset(file).and_then(|p| crate::film::Reel::open(&p)).map(Arc::new)).clone()
     }
 
-    fn shot(&self, name: &str, file: &str, n: usize) -> Option<Arc<RgbaImage>> {
+    fn shot(&self, name: &str, view: View, load: impl FnOnce() -> Option<Arc<RgbaImage>>) -> Option<Arc<RgbaImage>> {
         let mut s = self.shots.lock().unwrap();
         if let Some(hit) = s.iter().find(|x| x.0 == name) {
             return Some(hit.1.clone());
         }
-        let img = Arc::new(self.reel(file)?.picture(n)?);
+        let raw = load()?;
+        let img = if view == View::default() && raw.dimensions() == PANEL { raw } else { Arc::new(place(&raw, view, false)) };
         if s.len() >= 2 {
             s.remove(0);
         }
@@ -322,7 +326,25 @@ impl Renderer {
         Some(format!("{name}#{}", r.at(ms)))
     }
 
-    pub fn show_live(&self, img: Option<Arc<RgbaImage>>) {
+    /// All of a picture, without its view. `ms` is the moment of a video.
+    pub fn whole(&self, name: &str, ms: u64) -> Option<RgbaImage> {
+        let name = cut_view(name).1;
+        if let Some(url) = name.strip_prefix(crate::stream::PREFIX) {
+            return self.live.lock().unwrap().as_ref().filter(|l| l.0 == url).map(|l| (*l.1).clone());
+        }
+        let file = name.strip_prefix("file:")?;
+        if crate::film::is_film(file) {
+            let r = self.reel(file)?;
+            return r.picture(r.at(ms));
+        }
+        let i = load_image(&self.store.asset(file)?, 1600)?;
+        Some(if i.width().max(i.height()) > 1600 { i.thumbnail(1600, 1600) } else { i }.into_rgba8())
+    }
+
+    pub fn show_live(&self, img: Live1) {
+        if img.is_none() {
+            self.shots.lock().unwrap().clear(); // the next one counts from the start again
+        }
         *self.live.lock().unwrap() = img;
     }
 
@@ -676,6 +698,46 @@ pub fn cover(img: &DynamicImage, w: u32, h: u32) -> RgbaImage {
     base
 }
 
+/// Puts a picture on the panel the way its view says. `fine` takes more time for smaller pictures.
+pub fn place(img: &RgbaImage, view: View, fine: bool) -> RgbaImage {
+    let (pw, ph) = PANEL;
+    let mut out = RgbaImage::from_pixel(pw, ph, Rgba([0, 0, 0, 255]));
+    let (w, h) = (img.width() as f64, img.height() as f64);
+    let k = view.zoom * (pw as f64 / w).max(ph as f64 / h);
+    let (left, top) = (pw as f64 / 2.0 - view.x * w * k, ph as f64 / 2.0 - view.y * h * k);
+    if k == 1.0 || (fine && k < 1.0) {
+        let small = (k < 1.0).then(|| imageops::resize(img, (w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32, imageops::FilterType::CatmullRom));
+        imageops::overlay(&mut out, small.as_ref().unwrap_or(img), left.round() as i64, top.round() as i64);
+        return out;
+    }
+    // For every column: the pixels left and right of its place and how much the right one counts, of 256.
+    let spots = |n: u32, start: f64, size: u32| -> Vec<Option<(usize, usize, u32)>> {
+        (0..n).map(|i| {
+            let at = (i as f64 + 0.5 - start) / k;
+            (at >= 0.0 && at < size as f64).then(|| {
+                let p = (at - 0.5).clamp(0.0, size as f64 - 1.0);
+                (p as usize, (p as usize + 1).min(size as usize - 1), (p.fract() * 256.0) as u32)
+            })
+        }).collect()
+    };
+    let (xs, ys) = (spots(pw, left, img.width()), spots(ph, top, img.height()));
+    let row = img.width() as usize * 4;
+    for (line, y) in out.chunks_exact_mut(pw as usize * 4).zip(&ys) {
+        let Some((y0, y1, fy)) = *y else { continue };
+        let (a, b) = (&img.as_raw()[y0 * row..][..row], &img.as_raw()[y1 * row..][..row]);
+        for (px, x) in line.chunks_exact_mut(4).zip(&xs) {
+            let Some((x0, x1, fx)) = *x else { continue };
+            let (a0, a1, b0, b1) = (&a[x0 * 4..][..4], &a[x1 * 4..][..4], &b[x0 * 4..][..4], &b[x1 * 4..][..4]);
+            let mix = |c: usize| ((a0[c] as u32 * (256 - fx) + a1[c] as u32 * fx) * (256 - fy) + (b0[c] as u32 * (256 - fx) + b1[c] as u32 * fx) * fy) >> 16;
+            let alpha = mix(3);
+            for (c, p) in px.iter_mut().take(3).enumerate() {
+                *p = if alpha == 255 { mix(c) } else { mix(c) * alpha / 255 } as u8;
+            }
+        }
+    }
+    out
+}
+
 fn width(s: &str, size: f32) -> f32 {
     let f = FONT.as_scaled(PxScale::from(size));
     let mut prev = None;
@@ -865,6 +927,48 @@ mod tests {
         assert_eq!(r.tile(0, None, &name, &Live::default()).get_pixel(5, 5).0, [255, 0, 0, 255]);
         assert_eq!(r.tile(4, None, &name, &Live::default()).get_pixel(5, 5).0, [0, 0, 255, 255]);
         assert_eq!(r.tile(13, None, &name, &Live::default()).get_pixel(5, 5).0, [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn views_move_and_zoom() {
+        assert_eq!(cut_view("view:0,1,2|file:a.png"), ("view:0,1,2|", "file:a.png"));
+        assert_eq!(cut_view("url:https://a.b/x|y"), ("", "url:https://a.b/x|y"));
+        assert_eq!(View::of("view:0.25,7,99|url:x"), View { x: 0.25, y: 1.0, zoom: 20.0 });
+        assert_eq!([View::of("view:NaN,1,1|x"), View::of("view:1|x"), View::of("file:x")], [View::default(); 3]);
+        // Each pixel tells where it is.
+        let img = RgbaImage::from_fn(1600, 480, |x, y| Rgba([(x / 8) as u8, (y / 2) as u8, 0, 255]));
+        let at = |i: &RgbaImage, x, y| { let p = i.get_pixel(x, y).0; (p[0] as i32, p[1] as i32) };
+        let near = |a: (i32, i32), b: (i32, i32)| assert!((a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1, "{a:?} {b:?}");
+        for fine in [false, true] {
+            let left = place(&img, View { x: 0.25, y: 0.5, zoom: 1.0 }, fine);
+            near(at(&left, 0, 0), (0, 0));
+            near(at(&left, 799, 479), (99, 239));
+            let close = place(&img, View { x: 0.75, y: 0.5, zoom: 2.0 }, fine);
+            near(at(&close, 400, 240), (150, 120));
+            near(at(&close, 0, 0), (125, 60));
+            // All of it, with black above and below.
+            let all = place(&img, View { x: 0.5, y: 0.5, zoom: 0.5 }, fine);
+            near(at(&all, 799, 240), (199, 120));
+            assert_eq!(all.get_pixel(400, 118).0, [0, 0, 0, 255]);
+            assert!(all.get_pixel(400, 130).0[0] > 90 && all.get_pixel(400, 362).0[0] == 0);
+        }
+        let r = renderer("view");
+        let name = r.store.add_asset(&png(&img), "png").unwrap();
+        let p = r.panel(&format!("view:0.25,0.5,1|file:{name}")).unwrap();
+        near(at(&p, 0, 0), (0, 0));
+        near(at(&r.panel(&format!("file:{name}")).unwrap(), 0, 0), (50, 0));
+        assert_eq!(r.whole(&format!("view:0.25,0.5,1|file:{name}"), 0).unwrap().dimensions(), (1600, 480));
+    }
+
+    #[test]
+    #[ignore = "measures time"]
+    fn view_speed() {
+        let img = RgbaImage::from_pixel(854, 480, Rgba([9, 99, 200, 255]));
+        for zoom in [1.0, 1.7, 0.8] {
+            let t = std::time::Instant::now();
+            for _ in 0..50 { place(&img, View { x: 0.4, y: 0.5, zoom }, false); }
+            eprintln!("{zoom}: {:?}", t.elapsed() / 50);
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ Fast, friendly control software for the **Streonor S10 Pro** stream deck on Wind
 - **Websites**: open in any of your browsers, normally or in a private window. The key gets the site's logo. You can always choose another icon
 - **Icons**: over 2,000 symbols and logos, your own pictures, app icons and website logos
 - **Pictures for the whole deck**: startup screen, PC locked, deck not in use, and behind the keys of any page
+- **Move and zoom**: put any of these pictures and videos exactly where you want them, with the keys drawn on top
 - **Background videos**: a video or GIF behind the keys, on the lock screen or when the deck isn't in use, with the FPS you set
 - **Profiles, pages and folders**, with automatic switching by program, undo, copy and paste, import and export
 - **Light**: the window is only loaded while it is open; in the background only the small Rust engine works

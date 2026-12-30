@@ -399,6 +399,22 @@ fn picture(hub: Hubs, name: String, panel: bool) -> Option<String> {
     hub.renderer.icon(&name, 96, image::Rgba([255; 4])).map(|p| data_url(&render::png(&p)))
 }
 
+/// All of a picture or video without its view, for moving it around: how it looks and its size.
+/// With `at` it is a moment (in ms) of a video that already runs.
+#[tauri::command(async)]
+fn whole_picture(hub: Hubs, name: String, at: Option<u64>) -> Res<Option<(String, u32, u32)>> {
+    let base = config::cut_view(&name).1;
+    let img = match (hub.renderer.whole(base, at.unwrap_or(0)), base.strip_prefix(stream::PREFIX)) {
+        (Some(i), _) => i,
+        (None, Some(url)) if at.is_none() => stream::snapshot(url)?,
+        (None, _) if at.is_some() => return Ok(None),
+        _ => return Err("This picture can't be read".into()),
+    };
+    let moves = film::is_film(base) || stream::is_stream(base);
+    let src = if moves { format!("data:image/jpeg;base64,{}", B64.encode(film::jpeg(&img))) } else { data_url(&render::png(&img)) };
+    Ok(Some((src, img.width(), img.height())))
+}
+
 #[tauri::command(async)]
 fn icon_library() -> String {
     render::icons_json()
@@ -704,7 +720,7 @@ fn main() {
         .manage(Making::default())
         .invoke_handler(tauri::generate_handler![
             start, save_config, set_secret, stop_macros, mouse_position, minecraft_names, ha_entities, send_keys, goto_page, press, sleep_deck, list_apps, browsers, app_icon, use_app_icon,
-            use_favicon, import_picture, has_ffmpeg, play_sound, stop_sound, sound_shape, sound_devices, add_sound, link_sound, sound_tools, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
+            use_favicon, import_picture, whole_picture, has_ffmpeg, play_sound, stop_sound, sound_shape, sound_devices, add_sound, link_sound, sound_tools, check_stream, get_stream_tools, import_video, stop_video, film_start, film_add, film_end, picture, icon_library, audio_devices, audio_apps, running_apps,
             set_boot_picture, test_seamless, set_autostart, setup_access, export_profile, import_profile,
             check_update, install_update
         ])

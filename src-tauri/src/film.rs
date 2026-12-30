@@ -1,4 +1,4 @@
-//! Videos behind the keys. They are cut into ready 800x480 pictures once, so playing them costs very little and
+//! Videos behind the keys. They are cut into pictures that just fill the 800x480 panel once, so playing them costs very little and
 //! needs no video decoder: every JPEG in a row, then an index (when it ends in ms, where it ends in the file),
 //! the number of pictures and `MAGIC`.
 
@@ -35,6 +35,15 @@ fn rate(secs: u32, fps: u32) -> u32 {
 
 pub fn is_film(name: &str) -> bool {
     name.ends_with(".film")
+}
+
+/// The longest side a picture may have, for very wide or tall videos.
+const SIDE: u32 = 1600;
+
+/// FFmpeg's filter for pictures that fill the panel. What sticks out is kept, so it can still be moved.
+pub fn filter(fps: u32) -> String {
+    let (w, h) = PANEL;
+    format!("fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=bilinear,crop='min(iw,{SIDE})':'min(ih,{SIDE})',setsar=1")
 }
 
 fn text(e: impl std::fmt::Display) -> String {
@@ -112,8 +121,12 @@ impl Reel {
 }
 
 pub fn decode(jpeg: &[u8]) -> Option<RgbaImage> {
-    let img = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg).decode().ok()?;
-    ((img.width(), img.height()) == PANEL).then(|| img.into_rgba8())
+    let mut r = image::ImageReader::with_format(std::io::Cursor::new(jpeg), image::ImageFormat::Jpeg);
+    let mut lim = image::Limits::default();
+    lim.max_image_width = Some(SIDE);
+    lim.max_image_height = Some(SIDE);
+    r.limits(lim);
+    Some(r.decode().ok()?.into_rgba8())
 }
 
 // ---------------------------------------------------------------- making
@@ -202,11 +215,10 @@ pub fn from_video(store: &Store, path: &str, fps: u32, progress: impl Fn(u32, u3
         .stdin(Stdio::null()).stdout(Stdio::null()).output();
     let all = info.ok().and_then(|o| seconds(&String::from_utf8_lossy(&o.stderr)));
     let rate = rate(all.unwrap_or(u32::MAX), fps) as u64;
-    let (w, h) = PANEL;
     let mut cmd: Command = tools::command("ffmpeg");
     cmd.args(["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-i"]).arg(path)
         .args(["-map", "0:v:0", "-vf"])
-        .arg(format!("fps={rate},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bilinear,crop={w}:{h}"))
+        .arg(filter(rate as u32))
         .args(["-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", if rate == RATE as u64 && all.is_some_and(|a| a <= SHORT) { "5" } else { "7" }, "-f", "image2pipe", "-"])
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = match cmd.spawn() {
@@ -268,7 +280,11 @@ pub fn from_gif(store: &Store, data: &[u8]) -> Option<String> {
             ms => ms,
         };
         n += 1;
-        let img = crate::render::cover(&DynamicImage::ImageRgba8(f.into_buffer()), PANEL.0, PANEL.1);
+        let img = f.into_buffer();
+        let k = (PANEL.0 as f32 / img.width() as f32).max(PANEL.1 as f32 / img.height() as f32);
+        let to = |n: u32| ((n as f32 * k).round() as u32).min(SIDE);
+        let (w, h) = (to(img.width()), to(img.height()));
+        let img = crate::render::cover(&DynamicImage::ImageRgba8(img), w, h);
         if !m.add(end, jpeg(&img)).ok()? {
             break;
         }
@@ -276,7 +292,7 @@ pub fn from_gif(store: &Store, data: &[u8]) -> Option<String> {
     if n < 2 { None } else { m.finish(store).ok() }
 }
 
-fn jpeg(img: &RgbaImage) -> Vec<u8> {
+pub fn jpeg(img: &RgbaImage) -> Vec<u8> {
     let mut out = Vec::new();
     let rgb = DynamicImage::ImageRgba8(img.clone()).into_rgb8();
     JpegEncoder::new_with_quality(&mut out, 82).encode_image(&rgb).expect("encoding to memory");
@@ -373,6 +389,21 @@ pub mod tests {
         std::fs::write(&p, b"this is no video").unwrap();
         assert!(!matches!(from_video(&s, p.to_str().unwrap(), 15, |_, _| ()), Ok(Some(_))));
         assert_eq!(std::fs::read_dir(s.dir.join("assets")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn videos_keep_what_sticks_out() {
+        let s = store("shape");
+        for (size, want) in [("640x360", (854, 480)), ("300x600", (800, 1600)), ("1200x100", (1600, 480))] {
+            let p = s.dir.join(format!("{size}.avi"));
+            let made = tools::command("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc=s={size}:d=0.5:r=30"), "-c:v", "mjpeg"]).arg(&p).status();
+            if !made.is_ok_and(|m| m.success()) {
+                return; // no FFmpeg here
+            }
+            let name = from_video(&s, p.to_str().unwrap(), 15, |_, _| ()).unwrap().unwrap().finish(&s).unwrap();
+            let r = Reel::open(&s.asset(&name[5..]).unwrap()).unwrap();
+            assert_eq!(r.picture(0).unwrap().dimensions(), want, "{size}");
+        }
     }
 
     #[test]

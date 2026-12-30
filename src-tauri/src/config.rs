@@ -130,6 +130,40 @@ pub struct Turn {
     pub right: Action,
 }
 
+/// Where a picture sits on the panel. Kept in front of its name: `view:x,y,zoom|file:...`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct View {
+    /// The point of the picture in the middle of the panel; 0 is its left or top edge, 1 the other one.
+    pub x: f64,
+    pub y: f64,
+    /// At 1 the picture just fills the panel.
+    pub zoom: f64,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, zoom: 1.0 }
+    }
+}
+
+/// A name as (its view including the `|`, the picture itself).
+pub fn cut_view(name: &str) -> (&str, &str) {
+    match name.find('|') {
+        Some(i) if name.starts_with("view:") => name.split_at(i + 1),
+        _ => ("", name),
+    }
+}
+
+impl View {
+    pub fn of(name: &str) -> Self {
+        let v: Vec<f64> = cut_view(name).0.trim_start_matches("view:").trim_end_matches('|').split(',').filter_map(|n| n.parse().ok()).collect();
+        match v[..] {
+            [x, y, zoom] if v.iter().all(|n| n.is_finite()) => Self { x: x.clamp(0.0, 1.0), y: y.clamp(0.0, 1.0), zoom: zoom.clamp(0.05, 20.0) },
+            _ => Self::default(),
+        }
+    }
+}
+
 impl Page {
     pub fn backgrounds(&self) -> Vec<&String> {
         std::iter::once(&self.wallpaper).chain(&self.wallpapers).filter(|w| !w.is_empty()).collect()
